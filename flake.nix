@@ -12,7 +12,7 @@
   outputs = { self, nixpkgs, fenix }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
-      version = "0.1.0";
+      version = "0.1.1";
 
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system:
         let
@@ -588,7 +588,7 @@
               kotlin_out="$gradle_dir/app/src/main/java/dev/rstream/app"
               mkdir -p "$kotlin_out" "$gradle_dir/app/src/main/assets"
               cp LICENSE THIRD_PARTY_LICENSES.md apps/rstream/tauri.conf.json "$gradle_dir/app/src/main/assets/"
-              printf 'tauri.android.versionCode=100\ntauri.android.versionName=${version}\n' > "$gradle_dir/app/tauri.properties"
+              printf 'tauri.android.versionCode=101\ntauri.android.versionName=${version}\n' > "$gradle_dir/app/tauri.properties"
 
               export WRY_ANDROID_PACKAGE="dev.rstream.app"
               export WRY_ANDROID_LIBRARY="rstream_lib"
