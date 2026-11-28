@@ -7,9 +7,58 @@ use jni::{
     JNIEnv, JavaVM,
 };
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
+static CURRENT_ACTIVITY: Mutex<Option<Arc<GlobalRef>>> = Mutex::new(None);
+static NDK_CTX_ONCE: std::sync::Once = std::sync::Once::new();
+
+#[no_mangle]
+pub extern "system" fn Java_dev_rstream_app_MainActivity_nativeInitContext(
+    mut env: JNIEnv,
+    _class: JClass,
+    activity: JObject,
+) {
+    let Ok(vm) = env.get_java_vm() else { return };
+    let vm_ptr = vm.get_java_vm_pointer().cast();
+    let _ = JAVA_VM.set(vm);
+    if let Ok(global_act) = env.new_global_ref(&activity) {
+        if let Ok(mut slot) = CURRENT_ACTIVITY.lock() {
+            *slot = Some(Arc::new(global_act));
+        }
+    }
+    // Tauri's WryActivity does not populate ndk_context; initialize it once before __start_app runs.
+    NDK_CTX_ONCE.call_once(|| {
+        let app_obj = env
+            .call_method(&activity, "getApplicationContext", "()Landroid/content/Context;", &[])
+            .and_then(|v| v.l())
+            .ok()
+            .filter(|o| !o.is_null());
+        let target = app_obj.as_ref().unwrap_or(&activity);
+        if let Ok(global_ctx) = env.new_global_ref(target) {
+            let ctx_ptr = global_ctx.as_obj().as_raw().cast();
+            std::mem::forget(global_ctx);
+            unsafe { ndk_context::initialize_android_context(vm_ptr, ctx_ptr) };
+        }
+    });
+}
 
 fn with_activity<T>(f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<T>) -> Result<T> {
+    if let (Some(vm), Some(act_ref)) = (
+        JAVA_VM.get(),
+        CURRENT_ACTIVITY.lock().ok().and_then(|g| g.clone()),
+    ) {
+        let mut env = vm.attach_current_thread().map_err(|e| anyhow!("JNI attach: {e}"))?;
+        return env
+            .with_local_frame(16, |env| {
+                let result = f(env, act_ref.as_obj());
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                result
+            })
+            .map_err(|e| anyhow!("JNI: {e}"));
+    }
     let ctx = ndk_context::android_context();
     let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }.map_err(|e| anyhow!("JNI: {e}"))?;
     let mut env = vm.attach_current_thread().map_err(|e| anyhow!("JNI attach: {e}"))?;
