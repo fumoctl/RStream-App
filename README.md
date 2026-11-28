@@ -2,6 +2,13 @@
 
 Cross-platform serverless media player, downloader, and encrypted cloud library built with **Vanilla JS + Tauri v2 + `librclone` + `anacrolix/torrent` + `libmpv`** for **Linux**, **Windows**, and **Android / Android TV**.
 
+---
+
+> [!WARNING]
+> **VPN killswitch and interface-binding support is still experimental.**
+
+---
+
 ## Architecture Highlights
 
 - **Zero Pre-Bundled Add-ons:** Ships with an empty Stremio add-on list out of the box. Install any Stremio-compatible catalog, stream, or subtitle manifest URL in **Settings → Add-ons**.
