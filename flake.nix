@@ -34,6 +34,20 @@
           abi = if isAarch64 then "arm64-v8a" else "x86_64";
 
           # --- Android SDK 36 + NDK r28 (16 KB page-size support) ---
+          # Slim build-only SDK for goengine-android and android-apk (avoids multi-GB emulator images in CI).
+          androidBuild = pkgs.androidenv.composeAndroidPackages {
+            platformVersions = [ "36" ];
+            buildToolsVersions = [ "36.0.0" ];
+            includeEmulator = false;
+            includeSystemImages = false;
+            includeNDK = true;
+            ndkVersions = [ "28.2.13676358" ];
+          };
+          buildSdkRoot = "${androidBuild.androidsdk}/libexec/android-sdk";
+          buildNdkHome = "${buildSdkRoot}/ndk/28.2.13676358";
+          buildNdkBin = "${buildNdkHome}/toolchains/llvm/prebuilt/linux-x86_64/bin";
+
+          # Full SDK with emulator + system images for local `nix run .#android-emulator` and `nix develop`.
           android = pkgs.androidenv.composeAndroidPackages {
             platformVersions = [ "34" "35" "36" ];
             buildToolsVersions = [ "35.0.0" "36.0.0" ];
@@ -49,7 +63,7 @@
           ndkHome = "${androidSdkRoot}/ndk/28.2.13676358";
           ndkBin = "${ndkHome}/toolchains/llvm/prebuilt/linux-x86_64/bin";
 
-          # --- Rust Toolchain (Host + Android ABIs + Windows x86_64 GNU) ---
+          # --- Rust Toolchain (Host + Android ABIs + Windows x86_64 GNU on x86_64) ---
           fenixPkgs = fenix.packages.${system};
           rustToolchain = fenixPkgs.combine ([
             (fenixPkgs.stable.withComponents [
@@ -60,6 +74,7 @@
               "rustfmt"
               "rust-std"
             ])
+          ] ++ lib.optionals (!isAarch64) [
             fenixPkgs.targets.x86_64-linux-android.stable.rust-std
             fenixPkgs.targets.aarch64-linux-android.stable.rust-std
             fenixPkgs.targets.x86_64-pc-windows-gnu.stable.rust-std
@@ -74,7 +89,7 @@
             src = self;
             filter = path: _type:
               let rel = lib.removePrefix (toString self + "/") (toString path);
-              in !(rel == "flake.nix" || rel == "flake.lock");
+              in !(rel == "flake.nix" || rel == "flake.lock" || rel == "README.md" || rel == ".github" || lib.hasPrefix ".github/" rel);
           };
 
           mingw = pkgs.pkgsCross.mingw-msvcrt-x86_64 or pkgs.pkgsCross.mingwW64;
@@ -151,15 +166,15 @@
 
               mkdir -p android-arm64-v8a android-x86_64
               CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
-                CC="${ndkBin}/aarch64-linux-android26-clang" \
-                CXX="${ndkBin}/aarch64-linux-android26-clang++" \
+                CC="${buildNdkBin}/aarch64-linux-android26-clang" \
+                CXX="${buildNdkBin}/aarch64-linux-android26-clang++" \
                 CGO_LDFLAGS="-Wl,-soname,librclone.so -Wl,-z,max-page-size=16384" \
                 go build -mod=vendor -trimpath -ldflags="-s -w -checklinkname=0" -buildmode=c-shared \
                 -o android-arm64-v8a/librclone.so .
 
               CGO_ENABLED=1 GOOS=android GOARCH=amd64 \
-                CC="${ndkBin}/x86_64-linux-android26-clang" \
-                CXX="${ndkBin}/x86_64-linux-android26-clang++" \
+                CC="${buildNdkBin}/x86_64-linux-android26-clang" \
+                CXX="${buildNdkBin}/x86_64-linux-android26-clang++" \
                 CGO_LDFLAGS="-Wl,-soname,librclone.so -Wl,-z,max-page-size=16384" \
                 go build -mod=vendor -trimpath -ldflags="-s -w -checklinkname=0" -buildmode=c-shared \
                 -o android-x86_64/librclone.so .
@@ -509,23 +524,23 @@
             dontUseGradleBuild = true;
             dontUseGradleCheck = true;
 
-            ANDROID_HOME = androidSdkRoot;
-            ANDROID_SDK_ROOT = androidSdkRoot;
-            ANDROID_NDK_HOME = ndkHome;
+            ANDROID_HOME = buildSdkRoot;
+            ANDROID_SDK_ROOT = buildSdkRoot;
+            ANDROID_NDK_HOME = buildNdkHome;
             JAVA_HOME = "${pkgs.jdk21}";
-            ORG_GRADLE_PROJECT_android_aapt2FromMavenOverride = "${androidSdkRoot}/build-tools/36.0.0/aapt2";
+            ORG_GRADLE_PROJECT_android_aapt2FromMavenOverride = "${buildSdkRoot}/build-tools/36.0.0/aapt2";
 
-            CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER = "${ndkBin}/x86_64-linux-android26-clang";
+            CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER = "${buildNdkBin}/x86_64-linux-android26-clang";
             CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS = "-C link-arg=-Wl,-z,max-page-size=16384";
-            CC_x86_64_linux_android = "${ndkBin}/x86_64-linux-android26-clang";
-            CXX_x86_64_linux_android = "${ndkBin}/x86_64-linux-android26-clang++";
-            AR_x86_64_linux_android = "${ndkBin}/llvm-ar";
+            CC_x86_64_linux_android = "${buildNdkBin}/x86_64-linux-android26-clang";
+            CXX_x86_64_linux_android = "${buildNdkBin}/x86_64-linux-android26-clang++";
+            AR_x86_64_linux_android = "${buildNdkBin}/llvm-ar";
 
-            CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "${ndkBin}/aarch64-linux-android26-clang";
+            CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "${buildNdkBin}/aarch64-linux-android26-clang";
             CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "-C link-arg=-Wl,-z,max-page-size=16384";
-            CC_aarch64_linux_android = "${ndkBin}/aarch64-linux-android26-clang";
-            CXX_aarch64_linux_android = "${ndkBin}/aarch64-linux-android26-clang++";
-            AR_aarch64_linux_android = "${ndkBin}/llvm-ar";
+            CC_aarch64_linux_android = "${buildNdkBin}/aarch64-linux-android26-clang";
+            CXX_aarch64_linux_android = "${buildNdkBin}/aarch64-linux-android26-clang++";
+            AR_aarch64_linux_android = "${buildNdkBin}/llvm-ar";
 
             RSTREAM_MPV_ANDROID_DIR = "${mpv-android}";
             RSTREAM_LIBRCLONE_VENDOR_DIR = "${goengine-android}";
@@ -558,7 +573,7 @@
 
             gradleFlags = [
               "--no-configuration-cache"
-              "-Pandroid.aapt2FromMavenOverride=${androidSdkRoot}/build-tools/36.0.0/aapt2"
+              "-Pandroid.aapt2FromMavenOverride=${buildSdkRoot}/build-tools/36.0.0/aapt2"
               "-PabiList=arm64-v8a,x86_64"
               "-ParchList=arm64,x86_64"
               "-PtargetList=aarch64,x86_64"
@@ -614,8 +629,8 @@
               grep -q "assets/cacert.pem" <<<"$apk_contents"
               grep -q "assets/tauri.conf.json" <<<"$apk_contents"
 
-              zipalign="${androidSdkRoot}/build-tools/36.0.0/zipalign"
-              apksigner="${androidSdkRoot}/build-tools/36.0.0/apksigner"
+              zipalign="${buildSdkRoot}/build-tools/36.0.0/zipalign"
+              apksigner="${buildSdkRoot}/build-tools/36.0.0/apksigner"
               "$zipalign" -P 16 -f 4 "$unsigned_apk" "$TMPDIR/aligned.apk"
 
               ks="$TMPDIR/release.jks"

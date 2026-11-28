@@ -36,7 +36,8 @@ nix build .#android-apk
 
 ```nix
 {
-  inputs.rstream.url = "path:/path/to/RStream-App";
+  # Tracks the latest stable release automatically updated by CI:
+  inputs.rstream.url = "github:fumoctl/RStream-App/latest";
 
   outputs = { nixpkgs, rstream, ... }: {
     nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
