@@ -907,11 +907,33 @@ pub fn date_label(raw: &str) -> String {
     }
 }
 
+fn json_i64(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_u64().and_then(|n| i64::try_from(n).ok()))
+        .or_else(|| v.as_str()?.trim().parse().ok())
+}
+
+fn id_season_episode(id: &str) -> Option<(i64, i64)> {
+    let mut parts = id.rsplitn(3, ':');
+    let ep: i64 = parts.next()?.parse().ok()?;
+    let season: i64 = parts.next()?.parse().ok()?;
+    parts.next()?;
+    Some((season, ep))
+}
+
 fn episodes_from_meta(meta: &Value) -> Vec<Episode> {
     let mut episodes: Vec<Episode> = meta["videos"].as_array().into_iter().flatten().filter_map(|e| {
         let id = s(e, "id");
+        let id_se = id_season_episode(&id);
+        let season = json_i64(&e["season"]).or_else(|| id_se.map(|(s, _)| s)).unwrap_or(1);
+        let number = json_i64(&e["episode"])
+            .or_else(|| json_i64(&e["number"]))
+            .or_else(|| id_se.map(|(_, n)| n))
+            .unwrap_or(0);
         (!id.is_empty()).then(|| Episode {
-            id, season: e["season"].as_i64().unwrap_or(1), number: e["episode"].as_i64().unwrap_or(0),
+            id,
+            season,
+            number,
             title: Some(s(e, "title")).filter(|t| !t.is_empty()).unwrap_or_else(|| s(e, "name")),
             thumbnail: s(e, "thumbnail"),
             overview: Some(s(e, "overview")).filter(|t| !t.is_empty()).unwrap_or_else(|| s(e, "description")),
@@ -1870,6 +1892,24 @@ mod autoplay_bench {
     }
 
     /// The app's developer benchmark (`dev_autoplay`) on BENCH_LIST: every title cold, then fetched ahead.
+    #[test]
+    fn parses_episodes_with_strings_number_alias_and_id_fallback() {
+        let meta = json!({
+            "videos": [
+                { "id": "tt16419074:2:3", "season": null, "episode": null, "title": "Capote" },
+                { "id": "tt16419074:1:2", "season": "1", "episode": "2", "name": "Center of the Universe" },
+                { "id": "kitsu:99:5", "season": 1, "number": "5", "title": "Episode 5" },
+                { "id": "tt16419074:0:1", "season": 0, "episode": 1, "title": "Behind the Scenes" },
+            ]
+        });
+        let eps = episodes_from_meta(&meta);
+        assert_eq!(eps.len(), 4);
+        assert_eq!((eps[0].season, eps[0].number, eps[0].title.as_str()), (1, 2, "Center of the Universe"));
+        assert_eq!((eps[1].season, eps[1].number, eps[1].title.as_str()), (1, 5, "Episode 5"));
+        assert_eq!((eps[2].season, eps[2].number, eps[2].title.as_str()), (2, 3, "Capote"));
+        assert_eq!((eps[3].season, eps[3].number), (0, 1));
+    }
+
     #[test]
     #[ignore]
     fn dev_autoplay_list() {

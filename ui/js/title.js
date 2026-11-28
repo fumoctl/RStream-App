@@ -306,7 +306,7 @@ export function mountTitle(container, mediaInput, shell) {
       error: null,
     };
 
-    if (prompt.preselectedIndex !== undefined && dlState.sources.length > 0) {
+    if (prompt.preselectedIndex != null && dlState.sources.length > 0) {
       const pos = dlState.sources.findIndex((s) => s.index === prompt.preselectedIndex);
       if (pos >= 0) dlState.selectedIdx = pos;
     }
@@ -348,7 +348,7 @@ export function mountTitle(container, mediaInput, shell) {
         const playable = (res.sources || []).filter((s) => s.playable && !s.saved_kind);
         dlState.sources = playable;
         dlState.status = "ready";
-        if (prompt.preselectedIndex !== undefined) {
+        if (prompt.preselectedIndex != null) {
           const pos = playable.findIndex((s) => s.index === prompt.preselectedIndex);
           if (pos >= 0) dlState.selectedIdx = pos;
         }
@@ -363,7 +363,7 @@ export function mountTitle(container, mediaInput, shell) {
   }
 
   function ensureSeasonStills(seasonNum) {
-    if (seasonNum === null || seasonNum === undefined || seasonStills.has(seasonNum)) return;
+    if (typeof seasonNum !== "number" || Number.isNaN(seasonNum) || seasonStills.has(seasonNum)) return;
     seasonStills.set(seasonNum, {});
     invoke("episode_stills", { media, season: seasonNum })
       .then((map) => {
@@ -535,13 +535,14 @@ export function mountTitle(container, mediaInput, shell) {
     }
     seasonSet.sort((a, b) => (a === 0 ? 1e9 : a) - (b === 0 ? 1e9 : b));
 
-    if (activeSeason === null || !seasonSet.includes(activeSeason)) {
-      const fromLast =
-        media.last_video_id && list.find((e) => e.id === media.last_video_id)?.season;
+    if (activeSeason == null || !seasonSet.includes(activeSeason)) {
+      const fromLast = media.last_video_id
+        ? list.find((e) => e.id === media.last_video_id)?.season
+        : null;
       activeSeason =
-        fromLast !== undefined
+        fromLast != null
           ? fromLast
-          : list.find((e) => e.season > 0)?.season ?? seasonSet[0];
+          : list.find((e) => e.season > 0)?.season ?? seasonSet[0] ?? 1;
     }
     ensureSeasonStills(activeSeason);
 
@@ -567,7 +568,7 @@ export function mountTitle(container, mediaInput, shell) {
     const pages = Math.max(1, Math.ceil(shown.length / EPISODE_PAGE));
     const savedPage = activeRangeBySeason.get(activeSeason);
     const currentPage =
-      savedPage !== undefined && savedPage < pages
+      savedPage != null && savedPage < pages
         ? savedPage
         : nextIdx !== null
         ? Math.floor(nextIdx / EPISODE_PAGE)
@@ -1278,8 +1279,11 @@ export function mountTitle(container, mediaInput, shell) {
 
     const pickSeason = ev.target.closest("[data-pick-season]");
     if (pickSeason) {
-      activeSeason = parseInt(pickSeason.getAttribute("data-pick-season"), 10);
-      renderBodyOnly();
+      const n = parseInt(pickSeason.getAttribute("data-pick-season"), 10);
+      if (!Number.isNaN(n)) {
+        activeSeason = n;
+        renderBodyOnly();
+      }
       return;
     }
 

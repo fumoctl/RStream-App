@@ -175,10 +175,8 @@ mod imp {
             let _ = rgba;
             let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
             let _ = win.with_webview(|wv| {
-                use gtk::prelude::*;
                 let webview = wv.inner();
-                webview.set_app_paintable(true);
-                webview.queue_draw();
+                clear_webkit_bg_rgba(&webview);
             });
         }
         #[cfg(not(target_os = "linux"))]
@@ -187,6 +185,39 @@ mod imp {
                 rgba.0, rgba.1, rgba.2, rgba.3,
             )));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn clear_webkit_bg_rgba<W: gtk::glib::object::IsA<gtk::Widget>>(webview: &W) {
+        use gtk::glib::translate::ToGlibPtr;
+        use gtk::prelude::*;
+        #[repr(C)]
+        struct GdkRgba {
+            red: f64,
+            green: f64,
+            blue: f64,
+            alpha: f64,
+        }
+        unsafe {
+            let sym = libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"webkit_web_view_set_background_color".as_ptr(),
+            );
+            if !sym.is_null() {
+                let set_bg: unsafe extern "C" fn(*mut std::ffi::c_void, *const GdkRgba) =
+                    std::mem::transmute(sym);
+                let ptr: *mut gtk::ffi::GtkWidget = webview.as_ref().to_glib_none().0;
+                let clear = GdkRgba {
+                    red: 0.0,
+                    green: 0.0,
+                    blue: 0.0,
+                    alpha: 0.0,
+                };
+                set_bg(ptr.cast(), &clear);
+            }
+        }
+        webview.as_ref().set_app_paintable(true);
+        webview.as_ref().queue_draw();
     }
 
     #[cfg(target_os = "linux")]
@@ -354,8 +385,7 @@ mod imp {
                             vbox,
                         };
                         if veylo_video_surface::attach(&h, live_cb.clone()).is_some() {
-                            inner.set_app_paintable(true);
-                            inner.queue_draw();
+                            clear_webkit_bg_rgba(&inner);
                         }
                         for &ms in &[150u64, 450] {
                             let w = web.clone();

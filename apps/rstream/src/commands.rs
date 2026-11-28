@@ -32,6 +32,7 @@ static ACTIVE_FACTS: Mutex<(Facts, Option<String>)> = Mutex::new((
     },
     None,
 ));
+static LAST_PLAYER_STATUS: Mutex<Option<PlayerStatusEvent>> = Mutex::new(None);
 static SOURCES_CACHE: OnceLock<Mutex<HashMap<String, Vec<backend::Source>>>> = OnceLock::new();
 
 fn sources_map() -> &'static Mutex<HashMap<String, Vec<backend::Source>>> {
@@ -111,6 +112,9 @@ pub struct PlayerStatePayload {
 }
 
 fn emit_status(ev: PlayerStatusEvent) {
+    if let Ok(mut g) = LAST_PLAYER_STATUS.lock() {
+        *g = Some(ev.clone());
+    }
     if let Some(app) = crate::video::app_handle() {
         let _ = app.emit("player-status", ev);
     }
@@ -1003,6 +1007,8 @@ pub async fn app_bootstrap() -> Result<Value, String> {
         .ok()
         .and_then(|l| l.into_iter().next());
 
+    let player_status = LAST_PLAYER_STATUS.lock().ok().and_then(|g| g.clone());
+
     Ok(json!({
         "is_android": cfg!(target_os = "android"),
         "is_windows": cfg!(target_os = "windows"),
@@ -1014,6 +1020,7 @@ pub async fn app_bootstrap() -> Result<Value, String> {
         "addons": addons_ov,
         "history": history,
         "last_played": last_played,
+        "player_status": player_status,
         "screen_summary": {
             "title": screen_title,
             "about": screen_about,

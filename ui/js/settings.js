@@ -1296,7 +1296,7 @@ export function mountSettings(container, shell) {
         await patchSettings({ sync_profile: profileDraft });
         const res = await invoke("rclone_sync_now");
         invalidateHomeCache();
-        const total = (res?.databases_synced || 0) + (res?.profile_events_applied || 0);
+        const total = (res?.synced_remotes || 0) + (res?.synced_events || 0);
         rcNote = total > 0 ? `Profile synced (${total} remote update(s) applied).` : "Profile synced (up to date).";
       } catch (e) {
         rcErr = `Sync failed: ${e}`;

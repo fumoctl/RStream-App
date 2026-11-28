@@ -1231,6 +1231,14 @@ export function mountPlayer(host, shell) {
   syncHud();
 
   return {
+    refreshStatus() {
+      if (disposed) return;
+      if (shell.playerStatus?.title) payload.title = shell.playerStatus.title;
+      if (shell.playerStatus?.subtitle) payload.subtitle = shell.playerStatus.subtitle;
+      if (shell.playerStatus?.has_next != null) payload.has_next = Boolean(shell.playerStatus.has_next);
+      if (shell.playerStatus?.next_label !== undefined) payload.next_label = shell.playerStatus.next_label;
+      syncHud();
+    },
     updateState(nextPayload) {
       if (disposed || !nextPayload) return;
       const prevTitle = payload.title;

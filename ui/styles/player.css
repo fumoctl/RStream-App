@@ -5,7 +5,7 @@
    only the player's glass is drawn, lit by the title's accent like everything else. */
 html:has(.app.playing), body:has(.app.playing) { background: transparent; }
 .app.playing { padding-top: 0; }
-.app.playing > :not(.player) { display: none !important; }
+.app.playing > :not(.player):not(#player-slot) { display: none !important; }
 .player { position: fixed; inset: 0; z-index: 50; color: var(--bone); cursor: default; -webkit-user-select: none; user-select: none; }
 .player.calm { cursor: none; }
 .player-surface { position: absolute; inset: 0; }

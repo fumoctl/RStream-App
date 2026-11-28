@@ -164,6 +164,18 @@ mod glarea {
                 area.show();
                 area
             };
+            if web.parent().is_none() {
+                web.set_hexpand(true);
+                web.set_vexpand(true);
+                web.set_halign(gtk::Align::Fill);
+                web.set_valign(gtk::Align::Fill);
+                if let Some(rgba) = gtk::gdk::Screen::default().and_then(|s| s.rgba_visual()) {
+                    web.set_visual(Some(&rgba));
+                }
+                overlay.add_overlay(&web);
+                overlay.set_overlay_pass_through(&web, false);
+                web.show();
+            }
             (overlay, area)
         } else {
             let vbox = host.vbox.clone().ok_or("no box holding the web view")?;
@@ -178,12 +190,15 @@ mod glarea {
             overlay.set_vexpand(true);
             web.set_hexpand(true);
             web.set_vexpand(true);
+            web.set_halign(gtk::Align::Fill);
+            web.set_valign(gtk::Align::Fill);
             vbox.remove(&web);
             if let Some(rgba) = gtk::gdk::Screen::default().and_then(|s| s.rgba_visual()) {
                 web.set_visual(Some(&rgba));
             }
             overlay.add(&area);
             overlay.add_overlay(&web);
+            overlay.set_overlay_pass_through(&web, false);
             // Tauri v2's `tauri-runtime-wry` `undecorated_resizing` downcasts `web.parent().parent()`
             // to `gtk::Window` on every left-click/touch, so `overlay` must sit directly under `window`.
             if vbox.parent().as_ref() == Some(host.window.upcast_ref::<gtk::Widget>()) {

@@ -735,6 +735,8 @@ async function main() {
       if (shell.shortcutsOpen) shell.setShortcutsOpen(false);
       if (!activePlayer) {
         activePlayer = mountPlayer(playerSlot, shell);
+      } else {
+        activePlayer.refreshStatus();
       }
     } else {
       if (activePlayer) {
@@ -981,6 +983,9 @@ async function main() {
   // Initial mount
   await refreshLastPlayed();
   mountCurrentPage();
+  if (boot.player_status && boot.player_status.active) {
+    handlePlayerStatus(boot.player_status);
+  }
   appEl.focus();
 }
 

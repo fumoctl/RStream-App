@@ -306,7 +306,7 @@ pub fn run() {
                     tauri::window::Color(0, 0, 0, 255)
                 });
 
-                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
                 {
                     wb = wb.transparent(true);
                 }
