@@ -24,14 +24,6 @@ use tauri::Emitter;
 
 static PLAY_TICKET: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_LIVE: Mutex<Option<Arc<Live>>> = Mutex::new(None);
-static ACTIVE_FACTS: Mutex<(Facts, Option<String>)> = Mutex::new((
-    Facts {
-        resolution: String::new(),
-        picture: String::new(),
-        size: String::new(),
-    },
-    None,
-));
 static LAST_PLAYER_STATUS: Mutex<Option<PlayerStatusEvent>> = Mutex::new(None);
 static SOURCES_CACHE: OnceLock<Mutex<HashMap<String, Vec<backend::Source>>>> = OnceLock::new();
 
@@ -103,6 +95,8 @@ impl Default for PlayerStatusEvent {
 #[derive(Clone, Debug, Serialize)]
 pub struct PlayerStatePayload {
     pub state: State,
+    pub hardware: Option<String>,
+    pub facts: Facts,
     pub skip_offer: Option<Segment>,
     pub up_next_due: bool,
     pub title: String,
@@ -326,10 +320,14 @@ fn launch_play_request(
                             );
 
                             if let Some(app) = crate::video::app_handle() {
+                                let hardware = crate::engine::hardware(&s);
+                                let facts = crate::engine::facts(&state_live, &s);
                                 let _ = app.emit(
                                     "player-state",
                                     PlayerStatePayload {
                                         state: s.clone(),
+                                        hardware,
+                                        facts,
                                         skip_offer,
                                         up_next_due,
                                         title: st_title.clone(),
@@ -435,9 +433,6 @@ fn launch_play_request(
                     codec,
                     facts,
                 } => {
-                    if let Ok(mut g) = ACTIVE_FACTS.lock() {
-                        *g = (facts.clone(), decoder.clone());
-                    }
                     emit_status(PlayerStatusEvent {
                         kind: "playing".into(),
                         active: true,
@@ -1786,7 +1781,7 @@ pub fn player_action(action: String, payload: Value) -> Result<Value, String> {
             };
             live.set_fit(fit);
         }
-        "set_direct" => live.set_direct(payload["direct"].as_bool().unwrap_or(true)),
+        "set_direct" => live.choose_direct(payload["direct"].as_bool().unwrap_or(true)),
         "skip_segment" => {
             if let Ok(seg) = serde_json::from_value::<Segment>(payload["segment"].clone()) {
                 player_rules::skip(&live, seg);
@@ -1820,10 +1815,8 @@ pub fn player_details() -> Result<Vec<(String, String)>, String> {
         .clone()
         .ok_or_else(|| "No active player".to_owned())?;
     let s = live.state();
-    let (facts, hw) = ACTIVE_FACTS
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let facts = crate::engine::facts(&live, &s);
+    let hw = crate::engine::hardware(&s);
     Ok(player_rules::details(&live, &s, &facts, hw.as_deref())
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v))

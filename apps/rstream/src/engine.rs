@@ -138,6 +138,7 @@ pub struct Live {
     state: watch::Sender<State>,
     finish: Mutex<Option<Finish>>,
     ready: (Mutex<bool>, Condvar),
+    direct_manual: std::sync::atomic::AtomicBool,
 }
 
 /// A session handle for Dioxus props and signals (equal when it is the same session).
@@ -244,9 +245,10 @@ impl Live {
         let d = self.state().duration;
         if d > 0.0 { self.seek_to(d * percent / 100.0); }
     }
-    /// Subtitles mpv must draw itself leave the direct path: image subtitles (PGS, DVD) always,
-    /// styled ASS when the picture is SDR (on HDR the HDR wins, and the text is drawn plainly).
+    /// Subtitles mpv must draw itself leave the direct path unless the viewer explicitly chose an output mode:
+    /// image subtitles (PGS, DVD) always, styled ASS when the picture is SDR (on HDR the HDR wins, and the text is drawn plainly).
     fn fit_subtitles(&self, id: Option<i64>) {
+        if self.direct_manual.load(std::sync::atomic::Ordering::Relaxed) { return; }
         let s = self.state();
         if !s.direct { return; }
         let hdr = matches!(s.transfer.as_str(), "pq" | "hlg") || s.dv_profile > 0;
@@ -260,12 +262,29 @@ impl Live {
             let _ = self.mpv.set_property("panscan", if fit == Fit::Fill { 1.0 } else { 0.0 });
         }
     }
-    /// Android: switch between MediaCodec straight to the display and mpv's renderer.
+    /// Android: switch between MediaCodec straight to the display and mpv's software+GPU renderer.
     pub fn set_direct(&self, direct: bool) {
         if !cfg!(target_os = "android") || self.state().direct == direct { return; }
-        self.update(|s| { s.direct = direct; true });
-        let _ = self.mpv.set_property("hwdec", if direct { "mediacodec" } else { "mediacodec-copy" });
+        let loaded = self.state().loaded;
+        self.update(|s| {
+            s.direct = direct;
+            if !direct { s.hwdec = "no".into(); }
+            true
+        });
+        // Tear down both vd_lavc (AMediaCodec holds NATIVE_WINDOW_API_MEDIA) and the active VO
+        // (gpu-next holds NATIVE_WINDOW_API_EGL) before reconnecting Android's single-producer Surface.
+        let vid = if loaded { self.mpv.get_property::<i64>("vid").ok().filter(|&v| v > 0) } else { None };
+        if vid.is_some() { let _ = self.mpv.set_property("vid", "no"); }
+        let _ = self.mpv.set_property("vo", "null");
+        let _ = self.mpv.set_property("hwdec", if direct { "mediacodec" } else { "no" });
         let _ = self.mpv.set_property("vo", if direct { "mediacodec_embed" } else { "gpu-next" });
+        if let Some(v) = vid { let _ = self.mpv.set_property("vid", v); }
+    }
+    /// Android: viewer explicitly picked Direct or Rendered by mpv in the Picture menu; persist it.
+    pub fn choose_direct(&self, direct: bool) {
+        self.direct_manual.store(true, std::sync::atomic::Ordering::Relaxed);
+        backend::update_settings(|cfg| cfg.android_direct = direct);
+        self.set_direct(direct);
     }
     /// Dolby Vision profile 5 without a Dolby Vision panel: the RPU that rebuilds its colours only
     /// survives FFmpeg's own decoder, so mpv decodes on the CPU and reshapes on the GPU.
@@ -357,17 +376,19 @@ pub fn start(req: PlayRequest, events: UnboundedSender<PlayerEvent>, stop: Playe
     let parsed = rstream_mpv_config::MpvConfigDir::open_or_seed(backend::mpv_config_dir())
         .and_then(|dir| dir.parse_mpv_conf())
         .unwrap_or_default();
-    let direct = cfg!(target_os = "android") && !parsed.has_shaders;
+    let sw_forced = parsed.options.iter().any(|(k, v)| k == "hwdec" && v.eq_ignore_ascii_case("no"));
+    let direct = cfg!(target_os = "android") && cfg.android_direct && !parsed.has_shaders && !sw_forced;
     let mpv = create(&req, direct, &cfg, &parsed)?;
     let active_shaders = split_shader_list(&mpv.get_property::<String>("glsl-shaders").unwrap_or_default());
     let direct = direct && active_shaders.is_empty();
+    let direct_manual = std::sync::atomic::AtomicBool::new(cfg!(target_os = "android") && (!cfg.android_direct || sw_forced));
     let (state, _) = watch::channel(State {
         speed: 1.0, volume: 100.0, direct,
         sub_scale: cfg.sub_scale, sub_pos: cfg.sub_pos, sub_bg: cfg.sub_bg,
         active_shaders,
         ..Default::default()
     });
-    let live = Arc::new(Live { mpv, request: req, screen, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()) });
+    let live = Arc::new(Live { mpv, request: req, screen, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual });
     if let Ok(mut a) = ACTIVE.lock() { *a = Some(live.clone()); }
     let _ = events.send(PlayerEvent::Attached(LiveRef(live.clone())));
     std::thread::Builder::new().name("rstream-engine".into()).spawn(move || run(live, events, stop))?;
@@ -426,6 +447,7 @@ fn create(req: &PlayRequest, direct: bool, cfg: &backend::Settings, parsed: &rst
         // bundle below, Linux with the system's, Windows through Schannel and the Windows store.
         o.set_property("tls-verify", "yes")?;
         // Safe user options and shaders from `<data_dir>/mpv/mpv.conf` (never overriding platform vo/hwdec/tls).
+        let user_hwdec = parsed.options.iter().any(|(k, _)| k == "hwdec");
         for (k, v) in &parsed.options {
             if !k.starts_with("glsl-shader") {
                 let _ = o.set_property(k.as_str(), v.as_str());
@@ -441,7 +463,7 @@ fn create(req: &PlayRequest, direct: bool, cfg: &backend::Settings, parsed: &rst
             o.set_property("cursor-autohide", "no")?;
             // Clicks and the cursor pass through to the WebView above it (newer mpv; older ones ignore it).
             let _ = o.set_property("cursor-passthrough", true);
-            o.set_property("hwdec", "auto-safe")?;
+            if !user_hwdec { o.set_property("hwdec", "auto-safe")?; }
             o.set_property("demuxer-max-bytes", "256MiB")?;
             // HDR to an HDR screen: mpv asks Windows for an HDR10 swapchain when the video and
             // the screen are HDR (Windows "Use HDR" on), and tone-maps to SDR otherwise.
@@ -453,15 +475,16 @@ fn create(req: &PlayRequest, direct: bool, cfg: &backend::Settings, parsed: &rst
         #[cfg(not(any(target_os = "android", target_os = "windows")))]
         {
             o.set_property("vo", "libmpv")?;
-            o.set_property("hwdec", "auto-safe")?;
+            if !user_hwdec { o.set_property("hwdec", "auto-safe")?; }
             o.set_property("demuxer-max-bytes", "256MiB")?;
         }
         #[cfg(target_os = "android")]
         {
+            let _ = user_hwdec;
             o.set_property("vo", if direct { "mediacodec_embed" } else { "gpu-next" })?;
             o.set_property("gpu-context", "android")?;
             o.set_property("opengl-es", "yes")?;
-            o.set_property("hwdec", if direct { "mediacodec" } else { "mediacodec-copy" })?;
+            o.set_property("hwdec", if direct { "mediacodec" } else { "no" })?;
             o.set_property("hwdec-codecs", "all")?;
             o.set_property("force-window", "no")?;
             o.set_property("ao", "audiotrack,opensles")?;
@@ -706,7 +729,8 @@ fn run(live: Arc<Live>, events: UnboundedSender<PlayerEvent>, stop: PlayerHandle
                 ("audio-delay", PropertyData::Double(v)) => live.update(|s| { let c = (s.audio_delay - v).abs() > 0.001; s.audio_delay = v; c }),
                 ("sub-text", PropertyData::Str(t)) => { let t = t.to_owned(); live.update(|s| { let c = s.subtitle != t; s.subtitle = t; c }) }
                 ("sub-text", PropertyData::None) => live.update(|s| { let c = !s.subtitle.is_empty(); s.subtitle.clear(); c }),
-                ("hwdec-current", PropertyData::Str(t)) => { let t = t.to_owned(); live.update(|s| { s.hwdec = t; true }) }
+                ("hwdec-current", PropertyData::Str(t)) => { let t = t.to_owned(); live.update(|s| { let c = s.hwdec != t; s.hwdec = t; c }) }
+                ("hwdec-current", PropertyData::None) => live.update(|s| { let c = !s.hwdec.is_empty(); s.hwdec.clear(); c }),
                 ("track-list", PropertyData::Str(j)) => refresh_tracks_from_json(&live, j),
                 ("track-list" | "aid" | "sid", _) => refresh_tracks(&live),
                 _ => {}
@@ -1118,7 +1142,7 @@ mod tests {
         ensure_c_numeric_locale();
         let mpv = Mpv::with_initializer(|o| { o.set_property("config", false)?; o.set_property("vo", "null")?; o.set_property("ao", "null")?; Ok(()) }).unwrap();
         let (state, _) = watch::channel(State::default());
-        let live = Arc::new(Live { mpv, request: PlayRequest::default(), screen: None, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()) });
+        let live = Arc::new(Live { mpv, request: PlayRequest::default(), screen: None, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual: std::sync::atomic::AtomicBool::new(false) });
         let stop = PlayerHandle::default();
         let live2 = live.clone();
         std::thread::spawn(move || {
@@ -1150,5 +1174,20 @@ mod tests {
             "/tmp/rstream-mpv-shader-test/shaders/a.glsl".to_string(),
             "/tmp/rstream-mpv-shader-test/shaders/b.glsl".to_string(),
         ]);
+    }
+
+    #[test]
+    fn manual_direct_choice_blocks_subtitle_auto_switch_and_software_clears_hardware_label() {
+        assert_eq!(hardware(&State { hwdec: "no".into(), ..Default::default() }), None);
+        assert_eq!(hardware(&State { hwdec: String::new(), ..Default::default() }), None);
+        assert_eq!(hardware(&State { hwdec: "mediacodec".into(), ..Default::default() }), Some("MediaCodec".into()));
+
+        ensure_c_numeric_locale();
+        let mpv = Mpv::with_initializer(|o| { o.set_property("config", false)?; o.set_property("vo", "null")?; o.set_property("ao", "null")?; Ok(()) }).unwrap();
+        let ass_track = Track { id: 1, audio: false, selected: true, styled: true, label: "English, ASS".into(), ..Default::default() };
+        let (state, _) = watch::channel(State { direct: true, transfer: "bt.1886".into(), tracks: vec![ass_track], ..Default::default() });
+        let live = Live { mpv, request: PlayRequest::default(), screen: None, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual: std::sync::atomic::AtomicBool::new(true) };
+        live.fit_subtitles(Some(1));
+        assert!(live.state().direct, "manual output selection must not be overridden by fit_subtitles");
     }
 }

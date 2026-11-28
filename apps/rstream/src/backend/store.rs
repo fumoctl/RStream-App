@@ -16,6 +16,8 @@ pub struct Settings {
     pub stream_language: Option<String>,
     /// Windows: send HDR to the screen when it is in HDR (off: always tone-map to SDR).
     pub hdr_output: bool,
+    /// Android: true = Direct to display (MediaCodec), false = Rendered by mpv (software + gpu-next).
+    pub android_direct: bool,
     /// Subtitle font scale (0.6..=2.0, default 1.05).
     pub sub_scale: f64,
     /// Subtitle vertical position from top in percent (75..=100, default 100).
@@ -66,7 +68,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             better_posters: true, tmdb_key: None,
-            stream_language: Some(DEFAULT_LANGUAGE.into()), hdr_output: true,
+            stream_language: Some(DEFAULT_LANGUAGE.into()), hdr_output: true, android_direct: true,
             sub_scale: 1.05, sub_pos: 100, sub_bg: false, auto_next: true,
             torrent_killswitch: false, torrent_bind_interface: None, default_save_target: None,
             max_parallel_downloads: 3,
@@ -83,6 +85,7 @@ pub(crate) fn parse_settings_value(v: &Value) -> Settings {
         tmdb_key: v["tmdb_key"].as_str().map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned),
         stream_language: Some(audio_language(v)),
         hdr_output: v["hdr_output"].as_bool().unwrap_or(true),
+        android_direct: v["android_direct"].as_bool().unwrap_or(true),
         sub_scale: v["sub_scale"].as_f64().unwrap_or(1.05).clamp(0.6, 2.0),
         sub_pos: v["sub_pos"].as_i64().unwrap_or(100).clamp(70, 100) as i32,
         sub_bg: v["sub_bg"].as_bool().unwrap_or(false),
@@ -148,6 +151,7 @@ pub fn save_settings(settings: &Settings) {
         "tmdb_key": settings.tmdb_key,
         "stream_language": settings.stream_language,
         "hdr_output": settings.hdr_output,
+        "android_direct": settings.android_direct,
         "sub_scale": settings.sub_scale.clamp(0.6, 2.0),
         "sub_pos": settings.sub_pos.clamp(70, 100),
         "sub_bg": settings.sub_bg,

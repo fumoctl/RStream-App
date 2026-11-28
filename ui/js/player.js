@@ -229,6 +229,29 @@ export function mountPlayer(host, shell) {
   const scrubberEl = host.querySelector("#p-scrubber");
   const chapterTicksEl = host.querySelector("#p-chapter-ticks");
   const volSliderEl = host.querySelector("#p-vol-slider");
+  const titleEl = host.querySelector("#p-title");
+  const factsEl = host.querySelector("#p-facts");
+  const midEl = host.querySelector("#p-mid");
+  const playBtn = host.querySelector("#p-play-btn");
+  const timeCurEl = host.querySelector("#p-time-cur");
+  const timeRemEl = host.querySelector("#p-time-rem");
+  const chBtn = host.querySelector("#p-btn-chapters");
+  const muteBtn = host.querySelector("#p-mute-btn");
+  const nextBtn = host.querySelector("#p-next-btn");
+  const rotBtn = host.querySelector("#p-rot-btn");
+
+  function setHtml(el, html) {
+    if (el && el._prevHtml !== html) {
+      el._prevHtml = html;
+      el.innerHTML = html;
+    }
+  }
+
+  function setText(el, text) {
+    if (el && el.textContent !== text) {
+      el.textContent = text;
+    }
+  }
 
   function say(text) {
     if (disposed) return;
@@ -336,7 +359,10 @@ export function mountPlayer(host, shell) {
   function renderSheet() {
     if (disposed) return;
     if (!activeSheet) {
-      sheetSlot.innerHTML = "";
+      if (sheetSlot._sheetKind) {
+        sheetSlot._sheetKind = null;
+        sheetSlot.innerHTML = "";
+      }
       return;
     }
     const s = payload.state;
@@ -605,29 +631,38 @@ export function mountPlayer(host, shell) {
       </dl>`;
     }
 
-    sheetSlot.innerHTML = `<section class="player-sheet glass" role="dialog" aria-label="${esc(sheetTitle)}" ${activeSheet === "keys" ? 'aria-modal="true" tabindex="-1"' : ""}>
-      <div class="sheet-head">
-        <span class="group-name">${esc(sheetTitle)}</span>
-        ${iconBtn({ label: "Close (Esc)", icon: icons.close, cls: "glass", attrs: 'data-close-sheet="1"' })}
-      </div>
-      <div class="player-options">${inner}</div>
-    </section>`;
+    if (sheetSlot._sheetKind !== activeSheet) {
+      sheetSlot._sheetKind = activeSheet;
+      sheetSlot.innerHTML = `<section class="player-sheet glass" role="dialog" aria-label="${esc(sheetTitle)}" ${activeSheet === "keys" ? 'aria-modal="true" tabindex="-1"' : ""}>
+        <div class="sheet-head">
+          <span class="group-name">${esc(sheetTitle)}</span>
+          ${iconBtn({ label: "Close (Esc)", icon: icons.close, cls: "glass", attrs: 'data-close-sheet="1"' })}
+        </div>
+        <div class="player-options"></div>
+      </section>`;
+    }
 
-    const subSearchEl = sheetSlot.querySelector("#p-sub-search-input");
-    if (subSearchEl) {
-      subSearchEl.addEventListener("input", () => {
-        const pos = subSearchEl.selectionStart;
-        subQuery = subSearchEl.value;
-        renderSheet();
-        const nextEl = sheetSlot.querySelector("#p-sub-search-input");
-        if (nextEl) {
-          nextEl.focus();
-          if (typeof pos === "number") nextEl.setSelectionRange(pos, pos);
-        }
-      });
-      subSearchEl.addEventListener("keydown", (e) => {
-        if (e.key !== "Escape") e.stopPropagation();
-      });
+    const optsEl = sheetSlot.querySelector(".player-options");
+    const changed = optsEl && optsEl._prevHtml !== inner;
+    setHtml(optsEl, inner);
+
+    if (changed) {
+      const subSearchEl = sheetSlot.querySelector("#p-sub-search-input");
+      if (subSearchEl) {
+        subSearchEl.addEventListener("input", () => {
+          const pos = subSearchEl.selectionStart;
+          subQuery = subSearchEl.value;
+          renderSheet();
+          const nextEl = sheetSlot.querySelector("#p-sub-search-input");
+          if (nextEl) {
+            nextEl.focus();
+            if (typeof pos === "number") nextEl.setSelectionRange(pos, pos);
+          }
+        });
+        subSearchEl.addEventListener("keydown", (e) => {
+          if (e.key !== "Escape") e.stopPropagation();
+        });
+      }
     }
   }
 
@@ -675,15 +710,24 @@ export function mountPlayer(host, shell) {
 
   function renderUpNextCard() {
     const vis = isVisible();
+    const cls = vis ? "player-upnext lifted" : "player-upnext";
     const meta = upNextSecs !== null ? `Up next in ${upNextSecs} s` : "Up next";
-    upNextSlot.innerHTML = `<div class="${vis ? "player-upnext lifted" : "player-upnext"}" role="region" aria-label="Up next">
-      <span class="player-upnext-meta">${esc(meta)}</span>
-      <span class="player-upnext-title display">${esc(payload.next_label || "Next episode")}</span>
-      <div class="player-upnext-actions">
-        <button type="button" class="pill accent" data-p-act="next_episode">${icons.play}<span>Play now</span></button>
-        <button type="button" class="pill glass" data-dismiss-upnext="1"><span>Stay</span></button>
-      </div>
-    </div>`;
+    const label = payload.next_label || "Next episode";
+    let card = upNextSlot.querySelector(".player-upnext");
+    if (!card) {
+      upNextSlot.innerHTML = `<div class="${cls}" role="region" aria-label="Up next">
+        <span class="player-upnext-meta">${esc(meta)}</span>
+        <span class="player-upnext-title display">${esc(label)}</span>
+        <div class="player-upnext-actions">
+          <button type="button" class="pill accent" data-p-act="next_episode">${icons.play}<span>Play now</span></button>
+          <button type="button" class="pill glass" data-dismiss-upnext="1"><span>Stay</span></button>
+        </div>
+      </div>`;
+      return;
+    }
+    if (card.className !== cls) card.className = cls;
+    setText(card.querySelector(".player-upnext-meta"), meta);
+    setText(card.querySelector(".player-upnext-title"), label);
   }
 
   function syncHud() {
@@ -695,10 +739,15 @@ export function mountPlayer(host, shell) {
     const dur = Math.max(0, Number(s.duration) || 0);
     const pct = (v) => (dur > 0 ? Math.min(100, Math.max(0, (v / dur) * 100)) : 0);
 
-    host.querySelector("#p-title").textContent = payload.title || "";
+    setText(titleEl, payload.title || "");
 
-    const stFacts = shell.playerStatus?.facts || {};
-    const hw = shell.playerStatus?.hardware || (s.hwdec && s.hwdec !== "no" ? s.hwdec : null);
+    const stFacts = payload.facts || shell.playerStatus?.facts || {};
+    const hw =
+      payload.hardware !== undefined
+        ? payload.hardware
+        : s.hwdec && s.hwdec !== "no"
+        ? s.hwdec
+        : null;
     const pic = stFacts.picture || "";
     const shortPic = pic
       ? pic.includes("to SDR")
@@ -721,24 +770,24 @@ export function mountPlayer(host, shell) {
         `<span class="${hw ? "" : "warn"}" title="${hw ? "Hardware decoding" : "Software decoding"}">${esc(hw || "Software")}</span>`
       );
     }
-    host.querySelector("#p-facts").innerHTML = factsParts.join("");
+    setHtml(factsEl, factsParts.join(""));
 
     // Mid play/pause controls
-    const midEl = host.querySelector("#p-mid");
     if (midEl) {
       midEl.style.display = s.loaded && !s.error ? "" : "none";
-      const playBtn = host.querySelector("#p-play-btn");
       if (playBtn) {
-        playBtn.innerHTML = s.paused ? icons.play : icons.pause;
-        playBtn.setAttribute("aria-label", s.paused ? "Play (Space)" : "Pause (Space)");
-        playBtn.setAttribute("title", s.paused ? "Play (Space)" : "Pause (Space)");
+        setHtml(playBtn, s.paused ? icons.play : icons.pause);
+        const playLabel = s.paused ? "Play (Space)" : "Pause (Space)";
+        if (playBtn.getAttribute("aria-label") !== playLabel) {
+          playBtn.setAttribute("aria-label", playLabel);
+          playBtn.setAttribute("title", playLabel);
+        }
       }
     }
 
     // Scrubber & time
-    host.querySelector("#p-time-cur").textContent = formatClock(pos);
-    host.querySelector("#p-time-rem").textContent =
-      dur > 0 ? `-${formatClock(Math.max(0, dur - pos))}` : "";
+    setText(timeCurEl, formatClock(pos));
+    setText(timeRemEl, dur > 0 ? `-${formatClock(Math.max(0, dur - pos))}` : "");
     if (scrubVal === null) {
       scrubberEl.max = String(Math.max(1, dur));
       scrubberEl.value = String(pos);
@@ -748,44 +797,50 @@ export function mountPlayer(host, shell) {
     scrubberEl.style.setProperty("--buffered", `${pct(pos + (Number(s.buffered) || 0)).toFixed(2)}%`);
 
     if (dur > 0 && Array.isArray(s.chapters) && s.chapters.length > 0) {
-      chapterTicksEl.innerHTML = s.chapters
-        .filter((c) => c.start > 1 && c.start < dur - 1)
-        .map(
-          (c) =>
-            `<span class="chapter-tick" style="left:${pct(c.start).toFixed(2)}%" title="${esc(c.title)}"></span>`
-        )
-        .join("");
+      setHtml(
+        chapterTicksEl,
+        s.chapters
+          .filter((c) => c.start > 1 && c.start < dur - 1)
+          .map(
+            (c) =>
+              `<span class="chapter-tick" style="left:${pct(c.start).toFixed(2)}%" title="${esc(c.title)}"></span>`
+          )
+          .join("")
+      );
     } else {
-      chapterTicksEl.innerHTML = "";
+      setHtml(chapterTicksEl, "");
     }
 
     // Bottom buttons state
-    const chBtn = host.querySelector("#p-btn-chapters");
     if (chBtn) chBtn.style.display = (s.chapters || []).length > 0 ? "" : "none";
 
     for (const id of ["chapters", "audio", "subtitles", "speed", "picture", "shaders", "commands", "info", "keys"]) {
       const b = host.querySelector(`#p-btn-${id}`);
-      if (b) b.setAttribute("aria-pressed", activeSheet === id ? "true" : "false");
+      const pressed = activeSheet === id ? "true" : "false";
+      if (b && b.getAttribute("aria-pressed") !== pressed) b.setAttribute("aria-pressed", pressed);
     }
 
     if (volSliderEl) {
       const vol = Math.min(100, Math.max(0, Number(s.volume) || 0));
       volSliderEl.value = String(vol);
       volSliderEl.style.setProperty("--played", `${vol}%`);
-      const muteBtn = host.querySelector("#p-mute-btn");
       if (muteBtn) {
-        muteBtn.innerHTML = s.muted || vol <= 0 ? icons.muted : icons.audio;
-        muteBtn.setAttribute("aria-label", s.muted ? "Unmute (M)" : "Mute (M)");
+        setHtml(muteBtn, s.muted || vol <= 0 ? icons.muted : icons.audio);
+        const muteLabel = s.muted ? "Unmute (M)" : "Mute (M)";
+        if (muteBtn.getAttribute("aria-label") !== muteLabel) {
+          muteBtn.setAttribute("aria-label", muteLabel);
+        }
       }
     }
 
-    const nextBtn = host.querySelector("#p-next-btn");
     if (nextBtn) nextBtn.style.display = payload.has_next ? "" : "none";
 
-    const rotBtn = host.querySelector("#p-rot-btn");
     if (rotBtn) {
-      rotBtn.innerHTML = rotationLocked ? icons.lock : icons.unlock;
-      rotBtn.setAttribute("aria-pressed", rotationLocked ? "true" : "false");
+      setHtml(rotBtn, rotationLocked ? icons.lock : icons.unlock);
+      const rotPressed = rotationLocked ? "true" : "false";
+      if (rotBtn.getAttribute("aria-pressed") !== rotPressed) {
+        rotBtn.setAttribute("aria-pressed", rotPressed);
+      }
     }
 
     // Direct-mode HTML subtitle caption
@@ -793,19 +848,24 @@ export function mountPlayer(host, shell) {
     if (s.direct && subOn && s.subtitle && s.subtitle.trim()) {
       const subBottom = Math.min(35, Math.max(5, 107 - (Number(s.sub_pos) || 100)));
       const cls = `player-caption${vis ? " lifted" : ""}${s.sub_bg ? " bg" : ""}`;
-      captionSlot.innerHTML = `<div class="${cls}" style="--sub-scale:${s.sub_scale || 1.05};--sub-bottom:${subBottom}%" aria-live="polite">
+      setHtml(
+        captionSlot,
+        `<div class="${cls}" style="--sub-scale:${s.sub_scale || 1.05};--sub-bottom:${subBottom}%" aria-live="polite">
         ${s.subtitle
           .split("\n")
           .map((ln) => `<span>${esc(ln)}</span>`)
           .join("")}
-      </div>`;
+      </div>`
+      );
     } else {
-      captionSlot.innerHTML = "";
+      setHtml(captionSlot, "");
     }
 
     // Error / Loading spinner center slot
     if (s.error) {
-      centerSlot.innerHTML = `<div class="player-center">
+      setHtml(
+        centerSlot,
+        `<div class="player-center">
         <div class="glass panel player-error" role="alert">
           <span class="warn-icon big-icon">${icons.alert}</span>
           <p class="body-strong">${esc(s.error)}</p>
@@ -816,14 +876,18 @@ export function mountPlayer(host, shell) {
             <button type="button" class="pill glass" data-p-act="close">${icons.close}<span>Close</span></button>
           </div>
         </div>
-      </div>`;
+      </div>`
+      );
     } else if (s.buffering || !s.loaded) {
-      centerSlot.innerHTML = `<div class="player-center" aria-label="Loading"><div class="player-spinner"></div></div>`;
+      setHtml(
+        centerSlot,
+        `<div class="player-center" aria-label="Loading"><div class="player-spinner"></div></div>`
+      );
     } else {
-      centerSlot.innerHTML = "";
+      setHtml(centerSlot, "");
     }
 
-    // Skip intro / recap / credits pill
+    // Skip intro / recap / credits pill (updated in place so skip-in animation only plays once)
     syncUpNextTimer();
     const upNextActive = Boolean(upNextInterval);
     const offer = payload.skip_offer;
@@ -840,10 +904,17 @@ export function mountPlayer(host, shell) {
           : offer.kind === "Recap"
           ? "Skip recap"
           : "Next episode";
-      skipSlot.innerHTML = `<button type="button" class="${vis ? "pill glass player-skip lifted" : "pill glass player-skip"}" title="Enter" data-skip-seg="1">
-        <span>${lbl}</span>${icons.next}
-      </button>`;
-    } else {
+      const cls = vis ? "pill glass player-skip lifted" : "pill glass player-skip";
+      let skipBtn = skipSlot.querySelector(".player-skip");
+      if (!skipBtn) {
+        skipSlot.innerHTML = `<button type="button" class="${cls}" title="Enter" data-skip-seg="1">
+          <span class="player-skip-lbl">${lbl}</span>${icons.next}
+        </button>`;
+      } else {
+        if (skipBtn.className !== cls) skipBtn.className = cls;
+        setText(skipBtn.querySelector(".player-skip-lbl"), lbl);
+      }
+    } else if (skipSlot.firstChild) {
       skipSlot.innerHTML = "";
     }
   }
@@ -1181,7 +1252,16 @@ export function mountPlayer(host, shell) {
 
     const pickDirect = ev.target.closest("[data-pick-direct]");
     if (pickDirect) {
-      act("set_direct", { direct: pickDirect.getAttribute("data-pick-direct") === "true" });
+      const nextDirect = pickDirect.getAttribute("data-pick-direct") === "true";
+      payload.state.direct = nextDirect;
+      if (!nextDirect) {
+        payload.state.hwdec = "no";
+        payload.hardware = null;
+      }
+      if (shell.settings) shell.settings.android_direct = nextDirect;
+      syncHud();
+      renderSheet();
+      act("set_direct", { direct: nextDirect });
       return;
     }
 
