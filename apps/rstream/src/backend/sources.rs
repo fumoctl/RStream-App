@@ -82,9 +82,6 @@ static_re!(bluray, r"(?i)\b(?:BLU[ ._-]?RAY|BDRIP|BRRIP|BDREMUX|BD(?:25|50|66|10
 static_re!(web_dl, r"(?i)\bWEB(?:[ ._-]?DL)?\b");
 static_re!(web_rip, r"(?i)\bWEB[ ._-]?RIP\b");
 static_re!(low_source, r"(?i)\b(?:HDTV|PDTV|DVDRIP|DVDSCR|HDCAM|CAM|TS|HDTS|TELESYNC|TC|SCREENER)\b");
-// Filmed or copied in a cinema, or a pre-release screener: never Play's choice, whatever
-// resolution the name claims ("1080p HDTS" is a camera copy at 1080p). A bare "TS" isn't here:
-// it is also MPEG-TS, a container real releases use.
 static_re!(cinema_copy, r"(?i)\b(?:HD[ ._-]?CAM|CAM[ ._-]?RIP|CAM|HD[ ._-]?TS|TELESYNC|HD[ ._-]?TC|TELECINE|DVD[ ._-]?SCR|SCREENER)\b");
 static_re!(av1, r"(?i)\bAV1\b");
 // Resolution or HDR made up after the fact: AI upscales and SDR regraded to HDR.
