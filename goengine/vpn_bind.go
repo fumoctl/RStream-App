@@ -91,6 +91,7 @@ var (
 	testInterfacesMu   sync.RWMutex
 	testInterfacesList []NetworkInterface
 	testInterfacesSet  bool
+	platformVpnIfaces  = func() map[int]bool { return nil }
 )
 
 func normalizePolicy(p VpnPolicy) VpnPolicy {
@@ -130,7 +131,10 @@ func isVpnInterfaceName(name string) bool {
 			return true
 		}
 	}
-	for _, kw := range []string{"wireguard", "amnezia", "wintun", "openvpn", "tap-windows", "proton", "mullvad", "nordlynx"} {
+	for _, kw := range []string{
+		"wireguard", "amnezia", "wintun", "wintap", "openvpn", "tap-windows",
+		"proton", "mullvad", "nordlynx", "tailscale", "zerotier", "warp", "vpn", "tunnel",
+	} {
 		if strings.Contains(lower, kw) {
 			return true
 		}
@@ -232,6 +236,7 @@ func listInterfacesInternal() []NetworkInterface {
 	testInterfacesMu.RUnlock()
 
 	sysIfaces, _ := net.Interfaces()
+	platVpn := platformVpnIfaces()
 	byName := make(map[string]*NetworkInterface)
 	var order []string
 
@@ -266,7 +271,7 @@ func listInterfacesInternal() []NetworkInterface {
 			Name:      nif.Name,
 			Addrs:     usable,
 			IsUp:      isUp,
-			IsVpnLike: isVpnInterfaceName(nif.Name),
+			IsVpnLike: isVpnInterfaceName(nif.Name) || (nif.Flags&net.FlagPointToPoint) != 0 || platVpn[nif.Index],
 			ifIndex:   nif.Index,
 		}
 		byName[nif.Name] = item

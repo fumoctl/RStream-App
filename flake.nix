@@ -95,6 +95,7 @@
           mingw = pkgs.pkgsCross.mingw-msvcrt-x86_64 or pkgs.pkgsCross.mingwW64;
           mingwCc = mingw.stdenv.cc;
           mingwPthreads = mingw.windows.pthreads;
+          mingwMcfgthreads = mingw.windows.mcfgthreads or null;
 
           # --- Unified Go Engine (`librclone` + `anacrolix/torrent`) ---
           goengineVendorHash = "sha256-VOUA53nl4aBLtp63WY59FFu/aCbufJMoVEA3Gahorrk=";
@@ -454,17 +455,38 @@
                 cp -Lf "$wv2_dll" "$TMPDIR/WebView2Loader.dll"
                 extra_dlls+=("$TMPDIR/WebView2Loader.dll")
               fi
-              imported_dlls="$(${mingwCc}/bin/x86_64-w64-mingw32-objdump -p \
-                target/x86_64-pc-windows-gnu/release/rstream.exe \
-                "${goengine-windows}/windows-x86_64/librclone.dll" 2>/dev/null || true)"
-              for dll_name in libwinpthread-1.dll libgcc_s_seh-1.dll libstdc++-6.dll; do
-                if grep -qi "$dll_name" <<<"$imported_dlls"; then
+              mingw_search_dirs=(
+                "${mingwPthreads}/bin"
+                ${lib.optionalString (mingwMcfgthreads != null) ''"${mingwMcfgthreads}/bin"''}
+                "${mingwCc.cc.lib or mingwCc.cc}/x86_64-w64-mingw32/lib"
+                "${mingwCc.cc}/x86_64-w64-mingw32/lib"
+                "${mingwCc.cc}/bin"
+              )
+              scan_queue=(
+                target/x86_64-pc-windows-gnu/release/rstream.exe
+                "${mpv-windows}/libmpv-2.dll"
+                "${goengine-windows}/windows-x86_64/librclone.dll"
+                target/x86_64-pc-windows-gnu/release/vulkan-1.dll
+                "''${extra_dlls[@]}"
+              )
+              while [ "''${#scan_queue[@]}" -gt 0 ]; do
+                next_queue=()
+                imported_dlls="$(${mingwCc}/bin/x86_64-w64-mingw32-objdump -p "''${scan_queue[@]}" 2>/dev/null \
+                  | sed -n 's/^[[:space:]]*DLL Name:[[:space:]]*//p' | sort -u || true)"
+                while IFS= read -r dll_name; do
+                  [ -n "$dll_name" ] || continue
+                  case "''${dll_name,,}" in
+                    libmpv-2.dll|librclone.dll) continue ;;
+                    lib*.dll) ;;
+                    *) continue ;;
+                  esac
+                  [ -f "$TMPDIR/$dll_name" ] && continue
                   found_dll=""
                   gcc_cand="$(${mingwCc}/bin/x86_64-w64-mingw32-gcc -print-file-name="$dll_name" 2>/dev/null || true)"
                   if [ -n "$gcc_cand" ] && [ -f "$gcc_cand" ]; then
                     found_dll="$gcc_cand"
                   else
-                    for cand_dir in "${mingwPthreads}/bin" "${mingwCc.cc.lib or mingwCc.cc}/x86_64-w64-mingw32/lib" "${mingwCc.cc}/x86_64-w64-mingw32/lib" "${mingwCc.cc}/bin"; do
+                    for cand_dir in "''${mingw_search_dirs[@]}"; do
                       if [ -f "$cand_dir/$dll_name" ]; then
                         found_dll="$cand_dir/$dll_name"
                         break
@@ -474,7 +496,9 @@
                   [ -n "$found_dll" ] && [ -f "$found_dll" ] || { echo "Missing required MinGW runtime DLL: $dll_name" >&2; exit 1; }
                   cp -Lf "$found_dll" "$TMPDIR/$dll_name"
                   extra_dlls+=("$TMPDIR/$dll_name")
-                fi
+                  next_queue+=("$TMPDIR/$dll_name")
+                done <<<"$imported_dlls"
+                scan_queue=("''${next_queue[@]}")
               done
 
               python3 ./tools/pack-windows-portable.py \
@@ -754,6 +778,7 @@
           mingw = pkgs.pkgsCross.mingw-msvcrt-x86_64 or pkgs.pkgsCross.mingwW64;
           mingwCc = mingw.stdenv.cc;
           mingwPthreads = mingw.windows.pthreads;
+          mingwMcfgthreads = mingw.windows.mcfgthreads or null;
 
           fenixPkgs = fenix.packages.${system};
           rustToolchain = fenixPkgs.combine [

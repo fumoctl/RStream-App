@@ -160,6 +160,16 @@ func TestVpnKillswitchFailClosedAndInterfaceValidation(t *testing.T) {
 	if err := checkBindingStillValid(VpnPolicy{Killswitch: true}, b); err == nil {
 		t.Fatal("expected checkBindingStillValid to fail when wg0 drops")
 	}
+
+	// Case 5: Windows AmneziaVPN / AmneziaWG adapter names and descriptions are detected as VPN-like.
+	for _, vpnName := range []string{"AmneziaVPN", "AmneziaWG Tunnel", "WireGuard Tunnel", "Wintun Userspace Tunnel"} {
+		if !isVpnInterfaceName(vpnName) {
+			t.Fatalf("expected %q to be classified as VPN-like", vpnName)
+		}
+	}
+	if isVpnInterfaceName("Ethernet") || isVpnInterfaceName("Wi-Fi") {
+		t.Fatal("LAN/Wi-Fi names must not be classified as VPN-like")
+	}
 }
 
 func TestLoopbackSwarmRingStreamAndResumableDownload(t *testing.T) {

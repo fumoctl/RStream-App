@@ -191,14 +191,21 @@ mod win_dl {
     }
 
     pub unsafe fn load_library(path: &str) -> std::result::Result<*mut c_void, String> {
-        let wide: Vec<u16> = OsStr::new(path)
+        let norm = if path.contains('/') {
+            std::borrow::Cow::Owned(path.replace('/', "\\"))
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        };
+        let wide: Vec<u16> = OsStr::new(norm.as_ref())
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let flags = if !path.contains(['\\', '/', ':']) {
+        let flags = if !norm.contains(['\\', ':']) {
             LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
-        } else if Path::new(path).is_absolute() {
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+        } else if Path::new(norm.as_ref()).is_absolute() {
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+                | LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+                | LOAD_LIBRARY_SEARCH_SYSTEM32
         } else {
             0
         };
