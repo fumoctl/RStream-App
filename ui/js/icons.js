@@ -1,0 +1,94 @@
+// Inline 24px stroke icons matching RStream's design system; inherits currentColor.
+
+function glyph(d) {
+  return `<svg class="icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
+}
+
+export const icons = {
+  search: glyph("M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14Zm5-2 4.5 4.5"),
+  close: glyph("M6 6l12 12M18 6 6 18"),
+  download: glyph("M12 4v11m-5-5 5 5 5-5M5 20h14"),
+  history: glyph("M3.5 12a8.5 8.5 0 1 0 2.5-6M3.5 4v4h4M12 8v4l3 2"),
+  thumbUp: glyph("M7 10v10H4V10h3Zm0 0 4-7c1.4 0 2.3 1 2 2.4L12.4 9H18a2 2 0 0 1 2 2.3l-1.2 7A2 2 0 0 1 16.8 20H7"),
+  thumbDown: glyph("M17 14V4h3v10h-3Zm0 0-4 7c-1.4 0-2.3-1-2-2.4l.6-3.6H6a2 2 0 0 1-2-2.3l1.2-7A2 2 0 0 1 7.2 4H17"),
+  chevron: glyph("m7 10 5 5 5-5"),
+  play: glyph("M8 5.5v13l10.5-6.5L8 5.5Z"),
+  check: glyph("m5 12.5 4.5 4.5L19 7.5"),
+  playCircle: glyph("M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Zm-2-12.5v7l5.5-3.5L10 8.5Z"),
+  refresh: glyph("M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"),
+  house: glyph("M3.5 10.5 12 3.5l8.5 7V20a.5.5 0 0 1-.5.5h-5v-6h-6v6H4a.5.5 0 0 1-.5-.5v-9.5Z"),
+  sparkles: glyph("M11 3.5l1.7 4.8 4.8 1.7-4.8 1.7L11 16.5l-1.7-4.8L4.5 10l4.8-1.7L11 3.5Zm7 10 .8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2Z"),
+  stack: glyph("M4.5 5h3v14h-3zM10.5 5h3v14h-3zM16 5.8l2.9-.8 3.6 13.5-2.9.8z"),
+  sliders: glyph("M4 7h9m4 0h3M4 17h3m4 0h9M15 4.5v5M9 14.5v5"),
+  grid: glyph("M4.5 4.5h6v6h-6zM13.5 4.5h6v6h-6zM4.5 13.5h6v6h-6zM13.5 13.5h6v6h-6z"),
+  film: glyph("M4.5 4h15v16h-15zM8.5 4v16m7-16v16M4.5 8h4m-4 4h4m-4 4h4m7-8h4m-4 4h4m-4 4h4"),
+  tv: glyph("M3.5 7.5h17v12h-17zM8.5 3.5l3.5 4 3.5-4"),
+  blossom: glyph("M12 9.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Zm0 0c-2-3.5-1.2-6 0-6s2 2.5 0 6Zm2.4 1.7c2.4-3 5-3.3 5.4-2.1.4 1.2-1.6 2.8-5.4 2.1Zm-.9 2.8c3.8.4 5.2 2.6 4.3 3.4-.9.9-3.3 0-4.3-3.4Zm-3 0c-1 3.4-3.4 4.3-4.3 3.4-.9-.8.5-3 4.3-3.4Zm-.9-2.8C5.8 11.9 3.8 10.3 4.2 9.1c.4-1.2 3-.9 5.4 2.1Z"),
+  tag: glyph("M3.5 12V4.5a1 1 0 0 1 1-1H12l8.5 8.5-8.5 8.5L3.5 12ZM8 8h.01"),
+  calendar: glyph("M4.5 6h15v14h-15zM4.5 10h15M8.5 3.5v4m7-4v4"),
+  info: glyph("M12 20.5a8.5 8.5 0 1 0 0-17 8.5 8.5 0 0 0 0 17ZM12 11v5.5M12 7.8h.01"),
+  star: glyph("m12 3.5 2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9L12 3.5Z"),
+  heart: glyph("M12 19.5s-7-4.3-8.6-8.6A4.6 4.6 0 0 1 12 7.6a4.6 4.6 0 0 1 8.6 3.3c-1.6 4.3-8.6 8.6-8.6 8.6Z"),
+  arrowRight: glyph("M5 12h14m-6-6 6 6-6 6"),
+  undo: glyph("M9 13.5 4.5 9 9 4.5M4.5 9H14a5.5 5.5 0 0 1 0 11h-3"),
+  backspace: glyph("M20.5 5.5h-11l-6 6.5 6 6.5h11zM11.5 9.5l5 5m0-5-5 5"),
+  trash: glyph("M4.5 7h15M9.5 7V4.5h5V7m-8 0 1 12.5h9l1-12.5"),
+  alert: glyph("M12 4 21 19.5H3L12 4Zm0 6v4.5m0 2.5h.01"),
+  cpu: glyph("M7.5 7.5h9v9h-9zM10 3.5v4m4-4v4m-4 9v4m4-4v4M3.5 10h4m-4 4h4m9-4h4m-4 4h4"),
+  magnet: glyph("M6 4.5v7a6 6 0 0 0 12 0v-7h-4v7a2 2 0 0 1-4 0v-7H6Zm0 3.5h4m4 0h4"),
+  link: glyph("M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"),
+  arrowLeft: glyph("M19 12H5m6-6-6 6 6 6"),
+  bookmark: glyph("M6.5 3.5h11v17L12 16.5l-5.5 4v-17Z"),
+  clock: glyph("M12 20.5a8.5 8.5 0 1 0 0-17 8.5 8.5 0 0 0 0 17ZM12 7.5V12l3 2"),
+  clapper: glyph("M4 10h16v9.5H4zM4 10 3.3 6.6l15.5-3.2.7 3.4L4 10Zm4.5-4.8 2 3.6m3.5-4.6 2 3.6"),
+  users: glyph("M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Zm-6 9a6 6 0 0 1 12 0M16 4.3a3.5 3.5 0 0 1 0 6.4M18 14.4A6 6 0 0 1 21 20"),
+  pen: glyph("M4 20l4-1 11-11-3-3L5 16l-1 4Zm10-13 3 3"),
+  globe: glyph("M12 20.5a8.5 8.5 0 1 0 0-17 8.5 8.5 0 0 0 0 17ZM3.5 12h17M12 3.5c2.4 2.6 3.5 5.4 3.5 8.5s-1.1 5.9-3.5 8.5c-2.4-2.6-3.5-5.4-3.5-8.5s1.1-5.9 3.5-8.5Z"),
+  speech: glyph("M4 5.5h16v10H10l-4.5 3.5V15.5H4z"),
+  trophy: glyph("M7.5 4h9v5a4.5 4.5 0 0 1-9 0V4Zm0 1.5h-3a3 3 0 0 0 3 4m9-4h3a3 3 0 0 1-3 4M12 13.5V17m-4 3.5h8M9.5 17h5v3.5h-5z"),
+  list: glyph("M8.5 6.5h12M8.5 12h12M8.5 17.5h12M4 6.5h.01M4 12h.01M4 17.5h.01"),
+  eyeOff: glyph("M3.5 12S6.5 6 12 6s8.5 6 8.5 6-3 6-8.5 6-8.5-6-8.5-6Zm8.5 2.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5ZM4.5 19.5l15-15"),
+  camera: glyph("M3.5 7.5h12v10h-12zM15.5 11l5-3v8l-5-3"),
+  layers: glyph("M12 4 3.5 8.5 12 13l8.5-4.5L12 4Zm-8.5 8L12 16.5l8.5-4.5M3.5 15.5 12 20l8.5-4.5"),
+  next: glyph("M5 5.5l9 6.5-9 6.5v-13ZM18.5 5.5v13"),
+  pause: glyph("M8 5h2.5v14H8zM13.5 5H16v14h-2.5z"),
+  rewind10: glyph("M4.5 12a7.5 7.5 0 1 0 2.2-5.3M4.5 4v4h4M10 10v5M13 10h2a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-2v-5Z"),
+  forward10: glyph("M19.5 12a7.5 7.5 0 1 1-2.2-5.3M19.5 4v4h-4M8.5 10v5M11.5 10h2a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-2v-5Z"),
+  audio: glyph("M4 9.5h3.5L12 5.5v13l-4.5-4H4zM15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"),
+  muted: glyph("M4 9.5h3.5L12 5.5v13l-4.5-4H4zM16 9.5l5 5m0-5-5 5"),
+  subtitles: glyph("M3.5 5.5h17v13h-17zM7 12.5h3m2 0h5M7 15.5h6m2 0h2"),
+  gauge: glyph("M12 20a8 8 0 1 1 8-8M12 12l4.5-3.5M4.5 12h1m13 0h1M12 4.5v1"),
+  resize: glyph("M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5M9 12h6M12 9v6"),
+  expand: glyph("M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"),
+  moon: glyph("M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10Z"),
+  keyboard: glyph("M3 6h18v12H3zM6 9h.01M9 9h.01M12 9h.01M15 9h.01M18 9h.01M6 12h.01M9 12h.01M12 12h.01M15 12h.01M18 12h.01M7 15h10"),
+  lock: glyph("M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3"),
+  unlock: glyph("M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 6.8-1.2"),
+  pip: glyph("M3.5 5.5h17v13h-17zM12.5 12h6v4.5h-6z"),
+  copy: glyph("M9 9h10v11H9zM5 15H4.5A1.5 1.5 0 0 1 3 13.5v-8A1.5 1.5 0 0 1 4.5 4h8A1.5 1.5 0 0 1 14 5.5V6"),
+  upload: glyph("M12 15V4m-5 5 5-5 5 5M5 20h14"),
+  plus: glyph("M12 5v14M5 12h14"),
+  eye: glyph("M3.5 12S6.5 6 12 6s8.5 6 8.5 6-3 6-8.5 6-8.5-6-8.5-6Zm8.5 2.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z"),
+  clipboard: glyph("M9 4.5h6v3H9zM9 6H6.5A1.5 1.5 0 0 0 5 7.5v11A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5v-11A1.5 1.5 0 0 0 17.5 6H15"),
+  external: glyph("M14 4h6v6M20 4l-8.5 8.5M11 6H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"),
+  radar: glyph("M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16Zm0-3.5a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9Zm0-3.5a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z"),
+  stopCircle: glyph("M12 20.5a8.5 8.5 0 1 0 0-17 8.5 8.5 0 0 0 0 17ZM9.5 9.5h5v5h-5z"),
+};
+
+export function iconBtn({ label, icon, cls = "", pressed = null, disabled = false, attrs = "" }) {
+  const escLbl = String(label || "")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  const pAttr = pressed === null || pressed === undefined ? "" : ` aria-pressed="${pressed ? "true" : "false"}"`;
+  const dAttr = disabled ? " disabled" : "";
+  return `<button type="button" class="orb ${cls}" aria-label="${escLbl}" title="${escLbl}"${pAttr}${dAttr} ${attrs}>${icon}</button>`;
+}
+
+export const ratingLogos = {
+  imdb: "ratings/imdb.svg",
+  metacritic: "ratings/metacritic.svg",
+  fresh: "ratings/rotten-tomatoes-fresh.svg",
+  rotten: "ratings/rotten-tomatoes-rotten.svg",
+};
