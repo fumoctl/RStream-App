@@ -168,8 +168,15 @@ pub(super) fn cache_insert<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, 
     map.insert(key, value);
 }
 
-pub(crate) fn backend_data_dir() -> PathBuf { backend().data_dir.clone() }
-pub fn mpv_config_dir() -> PathBuf { backend().data_dir.join("mpv") }
+pub(crate) fn backend_data_dir() -> PathBuf {
+    BACKEND
+        .get()
+        .map(|b| b.data_dir.clone())
+        .unwrap_or_else(data_dir)
+}
+pub fn mpv_config_dir() -> PathBuf {
+    backend_data_dir().join("mpv")
+}
 pub(crate) fn backend_http() -> reqwest::Client { backend().http.clone() }
 
 pub(super) fn apply_torrent_vpn_policy(cfg: &Settings) {
