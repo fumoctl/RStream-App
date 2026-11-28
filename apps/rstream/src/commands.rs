@@ -1120,6 +1120,11 @@ pub async fn accent_for(url: String) -> Option<String> {
 }
 
 #[tauri::command]
+pub async fn search_catalogs() -> Vec<backend::SearchCatalogDef> {
+    backend::searchable_catalogs().await
+}
+
+#[tauri::command]
 pub async fn search_titles(query: String) -> Result<Value, String> {
     let out = backend::search(query).await.map_err(|e| format!("{e:#}"))?;
     let results: Vec<Value> = out
@@ -1136,8 +1141,38 @@ pub async fn search_titles(query: String) -> Result<Value, String> {
             })
         })
         .collect();
+    let groups: Vec<Value> = out
+        .groups
+        .into_iter()
+        .map(|g| {
+            let items: Vec<Value> = g
+                .items
+                .into_iter()
+                .map(|m| {
+                    let posters = backend::posters(&m);
+                    let frac = backend::progress_fraction(&m);
+                    json!({
+                        "addon": g.def.addon,
+                        "media": m,
+                        "posters": posters,
+                        "fraction": frac,
+                    })
+                })
+                .collect();
+            json!({
+                "key": g.def.key,
+                "addon": g.def.addon,
+                "catalog_id": g.def.catalog_id,
+                "catalog_name": g.def.catalog_name,
+                "catalog_type": g.def.catalog_type,
+                "label": g.def.label,
+                "items": items,
+            })
+        })
+        .collect();
     Ok(json!({
         "results": results,
+        "groups": groups,
         "failed": out.failed,
         "catalogs": out.catalogs,
     }))
@@ -2425,6 +2460,7 @@ pub fn register_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri
         catalog_row,
         posters_for,
         accent_for,
+        search_catalogs,
         search_titles,
         search_history_remember_query,
         search_history_remember_item,

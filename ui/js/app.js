@@ -13,6 +13,7 @@ import {
   openExternal,
   installFallbackImageHandler,
   mediaKey,
+  isFilmKind,
 } from "./api.js";
 import { icons, iconBtn } from "./icons.js";
 import { mountHome } from "./home.js";
@@ -289,6 +290,7 @@ async function main() {
   let failureToastTimer = null;
   let ytHandshakeTimer = null;
   let accentSeq = 0;
+  const navStack = [];
 
   root.innerHTML = `<div class="app${shell.isAndroid ? " android" : ""}${shell.isLinux ? " linux" : ""}" id="app-shell" tabindex="-1" style="--lamp:#f2efea;--top-inset:${shell.insets[0]}px;--bottom-inset:${shell.insets[1]}px">
     <div class="ambient" id="ambient-slot" aria-hidden="true"></div>
@@ -460,20 +462,85 @@ async function main() {
     const fromIdx = TABS.findIndex((t) => t.id === shell.tab);
     const toIdx = TABS.findIndex((t) => t.id === tabId);
     document.documentElement.style.setProperty("--dir", toIdx < fromIdx ? "-1" : "1");
+    navStack.length = 0;
     shell.closeSearch();
     shell.openedMedia = null;
     shell.tab = tabId;
     mountCurrentPage();
   };
 
+  function hideSearchForNavigation() {
+    if (!shell.searchOpen) return;
+    shell.searchOpen = false;
+    if (activeSearch) {
+      activeSearch.destroy();
+      activeSearch = null;
+    }
+    syncShellClassesAndInert();
+  }
+
   shell.openTitle = (media) => {
     if (!media) return;
     const prevKey = shell.openedMedia ? mediaKey(shell.openedMedia) : "";
     const nextKey = mediaKey(media);
+    if (shell.searchOpen) {
+      const snap = activeSearch ? activeSearch.getSnapshot() : { query: shell.searchDraft };
+      navStack.push({
+        from: "search",
+        search: snap,
+        prevMedia: shell.openedMedia,
+        tab: shell.tab,
+      });
+      hideSearchForNavigation();
+    } else if (shell.openedMedia && prevKey !== nextKey) {
+      navStack.push({
+        from: "title",
+        prevMedia: shell.openedMedia,
+        tab: shell.tab,
+      });
+    } else if (!shell.openedMedia) {
+      navStack.push({
+        from: "tab",
+        tab: shell.tab,
+      });
+    }
     shell.openedMedia = media;
     if (prevKey !== nextKey) {
       mountCurrentPage();
     }
+  };
+
+  shell.navigateBack = () => {
+    const entry = navStack.pop();
+    if (entry?.from === "search") {
+      shell.openedMedia = entry.prevMedia || null;
+      if (entry.tab) shell.tab = entry.tab;
+      mountCurrentPage();
+      shell.restoreSearch(entry.search);
+      return;
+    }
+    if (entry?.from === "title" && entry.prevMedia) {
+      shell.openedMedia = entry.prevMedia;
+      if (entry.tab) shell.tab = entry.tab;
+      mountCurrentPage();
+      return;
+    }
+    shell.openedMedia = null;
+    if (entry?.tab && entry.tab !== shell.tab) {
+      shell.tab = entry.tab;
+    }
+    mountCurrentPage();
+  };
+
+  shell.restoreSearch = (snapshot) => {
+    shell.searchDraft = snapshot?.query || "";
+    shell.searchOpen = true;
+    if (activeSearch) {
+      activeSearch.destroy();
+      activeSearch = null;
+    }
+    activeSearch = mountSearch(searchSlot, shell, snapshot || "");
+    syncShellClassesAndInert();
   };
 
   shell.openSearchWithQuery = (q) => {
@@ -583,7 +650,7 @@ async function main() {
       context = "Search";
     } else if (shell.openedMedia) {
       rows.push([["P"], "Play or resume"], [["S"], "Save"], [["T"], "Trailer"]);
-      if (shell.openedMedia.kind === "movie") {
+      if (isFilmKind(shell.openedMedia.kind)) {
         rows.push([["W"], "Watched"], [["O"], "Choose source"]);
       }
       rows.push([["Esc"], "Back"]);
@@ -795,8 +862,7 @@ async function main() {
   // Topbar / toast / shortcuts / theatre delegated clicks
   topbarSlot.addEventListener("click", (ev) => {
     if (ev.target.closest("[data-top-back]")) {
-      shell.openedMedia = null;
-      mountCurrentPage();
+      shell.navigateBack();
       return;
     }
     const dockBtn = ev.target.closest("[data-dock-tab]");
@@ -959,8 +1025,7 @@ async function main() {
       }
       if (shell.openedMedia) {
         ev.preventDefault();
-        shell.openedMedia = null;
-        mountCurrentPage();
+        shell.navigateBack();
         return;
       }
       if (shell.isTv && shell.tab !== "home") {

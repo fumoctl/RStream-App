@@ -26,6 +26,7 @@ struct SearchTarget {
     addon: Arc<Addon>,
     kind: String,
     id: String,
+    name: String,
     extra: Map<String, Value>,
 }
 
@@ -384,7 +385,13 @@ impl Core {
         body["cached"] = json!(false);
         Ok(body)
     }
-    fn matching(&self, req: &Value, resource: &str, kind: &str, id: &str) -> Result<Vec<Addon>> {
+    fn matching_with_kind<'a>(
+        &self,
+        req: &Value,
+        resource: &str,
+        kind: &'a str,
+        id: &str,
+    ) -> Result<Vec<(Addon, &'a str)>> {
         let addons = if let Some(url) = req.get("addon_url") {
             vec![self.get_addon(url.as_str().context("addon_url must be a string")?)?]
         } else {
@@ -392,16 +399,34 @@ impl Core {
         };
         Ok(addons
             .into_iter()
-            .filter(|a| a.supports(resource, kind, id))
+            .filter_map(|a| {
+                if a.supports(resource, kind, id) {
+                    return Some((a, kind));
+                }
+                if kind.ends_with(".series") {
+                    for fb in ["series", "anime"] {
+                        if a.supports(resource, fb, id) {
+                            return Some((a, fb));
+                        }
+                    }
+                } else if kind.ends_with(".movie") {
+                    for fb in ["movie", "anime"] {
+                        if a.supports(resource, fb, id) {
+                            return Some((a, fb));
+                        }
+                    }
+                }
+                None
+            })
             .collect())
     }
     async fn streams_targets(&self, req: &Value) -> Result<Value> {
         let kind = text(req, "type")?;
         let id = text(req, "id")?;
         let targets = self
-            .matching(req, "stream", kind, id)?
+            .matching_with_kind(req, "stream", kind, id)?
             .into_iter()
-            .map(|a| json!({"addon_name": a.name(), "addon_url": a.url}))
+            .map(|(a, _)| json!({"addon_name": a.name(), "addon_url": a.url}))
             .collect::<Vec<_>>();
         Ok(json!({"targets": targets}))
     }
@@ -409,16 +434,16 @@ impl Core {
         let kind = text(req, "type")?;
         let id = text(req, "id")?;
         // An optional addon_url narrows this to one addon (resolved and
-        // normalized by `matching`): the UI fans out one call per addon so
+        // normalized by `matching_with_kind`): the UI fans out one call per addon so
         // results stream in instead of waiting for the slowest addon.
         let force = req["force"] == true;
         let mut jobs = JoinSet::new();
-        for (i, a) in self
-            .matching(req, "stream", kind, id)?
+        for (i, (a, eff_kind)) in self
+            .matching_with_kind(req, "stream", kind, id)?
             .into_iter()
             .enumerate()
         {
-            let url = addon::endpoint(&a.url, "stream", kind, id, &Map::new())?;
+            let url = addon::endpoint(&a.url, "stream", eff_kind, id, &Map::new())?;
             let core = self.clone();
             jobs.spawn(async move {
                 let result = core.stream_resource(&a, &url, force).await;
@@ -478,12 +503,12 @@ impl Core {
         let id = text(req, "id")?;
         let extra = extras(req)?;
         let mut jobs = JoinSet::new();
-        for (i, a) in self
-            .matching(req, "subtitles", kind, id)?
+        for (i, (a, eff_kind)) in self
+            .matching_with_kind(req, "subtitles", kind, id)?
             .into_iter()
             .enumerate()
         {
-            let url = addon::endpoint(&a.url, "subtitles", kind, id, &extra)?;
+            let url = addon::endpoint(&a.url, "subtitles", eff_kind, id, &extra)?;
             let core = self.clone();
             jobs.spawn(async move {
                 let v = match core.fetch(&url, a.allow_http, 0, 0).await {
@@ -539,11 +564,13 @@ impl Core {
                 if addon::validate_extras(c, &base).is_err() {
                     continue;
                 }
+                let name = c["name"].as_str().unwrap_or_default().trim().to_owned();
                 catalogs += 1;
                 plan.push(SearchTarget {
                     addon: Arc::clone(&addon),
                     kind: kind.to_owned(),
                     id: id.to_owned(),
+                    name,
                     extra: base.clone(),
                 });
             }
@@ -555,9 +582,9 @@ impl Core {
         for (i, target) in self.search_plan(req)?.into_iter().enumerate() {
             let core = self.clone();
             jobs.spawn(async move {
-                let SearchTarget { addon: a, kind, id, extra } = target;
+                let SearchTarget { addon: a, kind, id, name, extra } = target;
                 let result = core.catalog(&a, &kind, &id, &extra, false).await;
-                let mut group = json!({"addon_name":a.name(),"addon_url":a.url,"catalog_id":id,"type":kind,"metas":[]});
+                let mut group = json!({"addon_name":a.name(),"addon_url":a.url,"catalog_id":id,"catalog_name":name,"type":kind,"metas":[]});
                 match result {
                     Ok(v) => {
                         group["metas"] = v["metas"].clone();

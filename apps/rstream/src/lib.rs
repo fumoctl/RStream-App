@@ -13,6 +13,8 @@ pub mod player;
 pub mod player_rules;
 #[cfg(not(target_os = "android"))]
 pub mod selftest;
+#[cfg(not(target_os = "android"))]
+pub mod single_instance;
 pub mod tracks;
 pub mod video;
 
@@ -23,6 +25,8 @@ use tauri::Manager;
 static TRAY_AVAILABLE: AtomicBool = AtomicBool::new(false);
 #[cfg(not(target_os = "android"))]
 static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(true);
+#[cfg(not(target_os = "android"))]
+static PENDING_RESTORE: AtomicBool = AtomicBool::new(false);
 
 pub fn is_tv() -> bool {
     #[cfg(target_os = "android")]
@@ -176,6 +180,35 @@ fn print_addons() {
 }
 
 #[cfg(not(target_os = "android"))]
+pub fn restore_main_window() {
+    let Some(app) = video::app_handle().cloned() else {
+        PENDING_RESTORE.store(true, Ordering::SeqCst);
+        return;
+    };
+    let ui_app = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = ui_app.get_webview_window("main") {
+            let _ = w.show();
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+            #[cfg(target_os = "linux")]
+            {
+                if let Ok(gtk_win) = w.gtk_window() {
+                    use gtk::prelude::*;
+                    gtk_win.show_all();
+                    gtk_win.deiconify();
+                    gtk_win.present();
+                }
+                let _ = w.with_webview(|wv| {
+                    use gtk::prelude::*;
+                    wv.inner().queue_draw();
+                });
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "android"))]
 fn setup_desktop_tray(app: &tauri::AppHandle) {
     use tauri::menu::{MenuBuilder, MenuItemBuilder};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -203,11 +236,7 @@ fn setup_desktop_tray(app: &tauri::AppHandle) {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.unminimize();
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+                restore_main_window();
             }
             "sync" => {
                 backend::trigger_profile_sync_now();
@@ -221,18 +250,14 @@ fn setup_desktop_tray(app: &tauri::AppHandle) {
             }
             _ => {}
         })
-        .on_tray_icon_event(|tray, event| {
+        .on_tray_icon_event(|_tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
             } = event
             {
-                if let Some(w) = tray.app_handle().get_webview_window("main") {
-                    let _ = w.unminimize();
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+                restore_main_window();
             }
         });
     if let Some(ic) = icon {
@@ -280,6 +305,10 @@ pub fn run() {
                 .and_then(|i| args.get(i + 1));
             std::process::exit(selftest::check_picture(&args[2], report.map(String::as_str)));
         }
+        if !single_instance::try_claim_or_activate(&backend::backend_data_dir(), restore_main_window)
+        {
+            return;
+        }
         #[cfg(target_os = "linux")]
         configure_linux_webkit_env();
     }
@@ -320,6 +349,9 @@ pub fn run() {
                 let window = wb.build()?;
                 video::register_main_window(window);
                 setup_desktop_tray(&handle);
+                if PENDING_RESTORE.swap(false, Ordering::SeqCst) {
+                    restore_main_window();
+                }
             }
 
             #[cfg(target_os = "android")]

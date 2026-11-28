@@ -15,6 +15,7 @@ import {
   typeLabel,
   episodeLabel,
   formatDateLabel,
+  isFilmKind,
 } from "./api.js";
 import { icons, iconBtn, ratingLogos } from "./icons.js";
 
@@ -52,10 +53,71 @@ function upNextEpisodeId(episodes, media, seenSet) {
   return null;
 }
 
+function filterSourceList(list, query, addonFilter) {
+  const words = String(query || "")
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  return (list || []).filter((src) => {
+    if (addonFilter && src.addon !== addonFilter) return false;
+    if (words.length === 0) return true;
+    const hay = [
+      src.label_line,
+      src.name,
+      src.description,
+      src.filename,
+      src.addon,
+      src.quality,
+      src.hdr,
+      src.indexer,
+    ]
+      .filter(Boolean)
+      .join("\n")
+      .toLowerCase();
+    return words.every((w) => hay.includes(w));
+  });
+}
+
+function sourceDetailLines(src) {
+  const primary = String(src.label_line || "").trim();
+  const primaryLow = primary.toLowerCase();
+  const addonLow = String(src.addon || "").trim().toLowerCase();
+  const qualLow = String(src.quality || "").trim().toLowerCase();
+  const hdrLow = String(src.hdr || "").trim().toLowerCase();
+
+  const extra = [];
+  const seen = new Set([primaryLow]);
+
+  for (const raw of String(src.name || "").split(/\r?\n/)) {
+    const ln = raw.trim();
+    const low = ln.toLowerCase();
+    if (!ln || seen.has(low) || low === addonLow || low === qualLow || low === hdrLow) continue;
+    seen.add(low);
+    extra.push(ln);
+  }
+  for (const raw of String(src.description || "").split(/\r?\n/)) {
+    const ln = raw.trim();
+    const low = ln.toLowerCase();
+    if (!ln || seen.has(low)) continue;
+    seen.add(low);
+    extra.push(ln);
+  }
+  const fn = String(src.filename || "").trim();
+  if (fn && !seen.has(fn.toLowerCase()) && !extra.some((l) => l.includes(fn))) {
+    extra.push(fn);
+  }
+
+  const sizeShownInExtra =
+    src.size && extra.some((l) => l.includes("💾") || l.toLowerCase().includes(src.size.toLowerCase()));
+  const metaLine = src.size && !sizeShownInExtra ? `${src.addon}, ${src.size}` : src.addon;
+  return { primary, extra, metaLine };
+}
+
 export function mountTitle(container, mediaInput, shell) {
   let disposed = false;
   let media = { ...mediaInput };
-  const isFilm = media.kind === "movie";
+  const isFilm = isFilmKind(media.kind);
 
   let metaStatus = "loading"; // loading | ready | failed
   let meta = null;
@@ -92,9 +154,12 @@ export function mountTitle(container, mediaInput, shell) {
   // Sheets / Modals
   let chooser = null; // { videoId, label }
   let chooserSources = { status: "loading", sources: [], failed: [] };
-  let chooserExpandedIdx = null;
+  let chooserQuery = "";
+  let chooserAddon = "";
 
   let dlPrompt = null; // { scope: "movie"|"episode"|"season"|"show", episode?, seasonName?, episodes?, preselectedIndex?, preloadedSources? }
+  let dlQuery = "";
+  let dlAddon = "";
   let dlState = {
     status: "loading",
     sources: [],
@@ -270,15 +335,19 @@ export function mountTitle(container, mediaInput, shell) {
 
   function openChooser(videoId, label = null) {
     chooser = { videoId, label };
-    chooserExpandedIdx = null;
+    chooserQuery = "";
     chooserSources = { status: "loading", sources: [], failed: [] };
     renderModals();
     invoke("list_sources", { media, videoId })
       .then((res) => {
         if (disposed || !chooser || chooser.videoId !== videoId) return;
+        const loaded = res.sources || [];
+        if (chooserAddon && !loaded.some((s) => s.addon === chooserAddon)) {
+          chooserAddon = "";
+        }
         chooserSources = {
           status: "ready",
-          sources: res.sources || [],
+          sources: loaded,
           failed: res.failed || [],
         };
         renderModals();
@@ -292,6 +361,8 @@ export function mountTitle(container, mediaInput, shell) {
 
   async function openDownloadModal(prompt) {
     dlPrompt = prompt;
+    dlQuery = "";
+    dlAddon = "";
     const isBatch = prompt.scope === "season" || prompt.scope === "show";
     const batchEps = prompt.episodes || [];
     const defaultTarget = shell.settings?.default_save_target || "";
@@ -848,6 +919,53 @@ export function mountTitle(container, mediaInput, shell) {
     bodyEl.innerHTML = html;
   }
 
+  function renderChooserRowsHtml(filtered, totalCount) {
+    if (totalCount === 0) {
+      return `<p class="dim">No sources found from installed add-ons.</p>`;
+    }
+    if (filtered.length === 0) {
+      return `<p class="dim">No sources match your filter.</p>`;
+    }
+    return `<div class="rows">
+      ${filtered
+        .map((src) => {
+          const goIcon =
+            src.kind === "direct" ? icons.play : src.kind === "torrent" ? icons.magnet : icons.link;
+          const { primary, extra, metaLine } = sourceDetailLines(src);
+          return `<div class="${src.playable ? "source glass" : "source glass muted"}">
+            <button type="button" class="source-main" ${!src.playable ? "disabled" : ""} title="${esc(src.unplayable_reason || "")}" data-pick-source-idx="${src.index}">
+              <div class="source-tags">
+                <span class="tag q">${esc(src.quality || "?")}</span>
+                ${src.saved_kind ? `<span class="tag hdr">${src.saved_kind === "cloud" ? "CLOUD" : "SAVED"}</span>` : ""}
+                ${src.hdr ? `<span class="tag hdr">${esc(src.hdr)}</span>` : ""}
+              </div>
+              <div class="source-text">
+                <span class="source-file">${esc(primary)}</span>
+                ${extra.map((ln) => `<span class="source-sub">${esc(ln)}</span>`).join("")}
+                <span class="source-meta dim">${esc(metaLine)}</span>
+              </div>
+              <span class="source-go">${goIcon}</span>
+            </button>
+            ${
+              src.playable && !src.saved_kind
+                ? iconBtn({
+                    label: "Download for offline playback",
+                    icon: icons.download,
+                    cls: "small",
+                    attrs: `data-save-from-chooser="${src.index}"`,
+                  })
+                : ""
+            }
+          </div>`;
+        })
+        .join("")}
+    </div>`;
+  }
+
+  function chooserCountText(filteredLen, totalLen) {
+    return filteredLen === totalLen ? `${totalLen}` : `${filteredLen} / ${totalLen}`;
+  }
+
   function renderModals() {
     const modalSlot = container.querySelector("#title-modals");
     if (!modalSlot) return;
@@ -859,15 +977,43 @@ export function mountTitle(container, mediaInput, shell) {
       const st = chooserSources.status;
       const list = chooserSources.sources || [];
       const failed = chooserSources.failed || [];
+      const addons = [];
+      const addonCounts = new Map();
+      for (const s of list) {
+        if (!s.addon) continue;
+        if (!addonCounts.has(s.addon)) addons.push(s.addon);
+        addonCounts.set(s.addon, (addonCounts.get(s.addon) || 0) + 1);
+      }
+      const filtered = filterSourceList(list, chooserQuery, chooserAddon);
 
       html += `<div class="scrim bottom" data-scrim-close="chooser">
         <section class="bottom-sheet glass" role="dialog" aria-modal="true" aria-label="Sources for ${esc(fullTitle)}" data-stop-prop="1">
           <div class="sheet-head">
             <span class="group-icon">${icons.list}</span>
             <span class="group-name">${esc(fullTitle)}</span>
-            ${st === "ready" ? `<span class="tnum dim">${list.length}</span>` : ""}
+            ${st === "ready" ? `<span class="tnum dim" id="chooser-count-slot">${chooserCountText(filtered.length, list.length)}</span>` : ""}
             ${iconBtn({ label: "Close", icon: icons.close, cls: "glass", attrs: 'data-close-chooser="1"' })}
           </div>
+          ${
+            st === "ready" && list.length > 0
+              ? `<div class="source-filters">
+                  <div class="source-filter-search">
+                    <span class="sub-search-icon" aria-hidden="true">${icons.search}</span>
+                    <input id="chooser-filter-input" type="search" placeholder="Filter words (e.g. 1080p, dual audio, flac, x265)…" aria-label="Filter sources by words" value="${esc(chooserQuery)}" autocomplete="off" spellcheck="false" />
+                    <span id="chooser-clear-slot">${chooserQuery ? `<button type="button" class="bare sub-search-clear" aria-label="Clear filter" data-clear-chooser-q="1">${icons.close}</button>` : ""}</span>
+                  </div>
+                  <select id="chooser-addon-select" class="select-field source-addon-select" aria-label="Filter by add-on">
+                    <option value="" ${!chooserAddon ? "selected" : ""}>All add-ons (${list.length})</option>
+                    ${addons
+                      .map(
+                        (a) =>
+                          `<option value="${esc(a)}" ${chooserAddon === a ? "selected" : ""}>${esc(a)} (${addonCounts.get(a)})</option>`
+                      )
+                      .join("")}
+                  </select>
+                </div>`
+              : ""
+          }
           <div class="sheet-scroll">
             ${
               st === "loading"
@@ -876,60 +1022,7 @@ export function mountTitle(container, mediaInput, shell) {
                 ? `<div class="notice glass"><span class="warn-icon">${icons.alert}</span><span>${esc(chooserSources.error || "Unavailable")}</span></div>`
                 : `
                   ${failed.length > 0 ? `<div class="notice glass" role="alert"><span class="warn-icon">${icons.alert}</span><span>${esc(failed.join(", "))} offline</span></div>` : ""}
-                  ${list.length === 0 ? `<p class="dim">No sources found from installed add-ons.</p>` : ""}
-                  <div class="rows">
-                    ${list
-                      .map((src, idx) => {
-                        const open = chooserExpandedIdx === idx;
-                        const goIcon =
-                          src.kind === "direct"
-                            ? icons.play
-                            : src.kind === "torrent"
-                            ? icons.magnet
-                            : icons.link;
-                        return `<div class="${src.playable ? "source glass" : "source glass muted"}">
-                          <button type="button" class="source-main" ${!src.playable ? "disabled" : ""} title="${esc(src.unplayable_reason || "")}" data-pick-source-idx="${src.index}">
-                            <div class="source-tags">
-                              <span class="tag q">${esc(src.quality || "?")}</span>
-                              ${src.saved_kind ? `<span class="tag hdr">${src.saved_kind === "cloud" ? "CLOUD" : "SAVED"}</span>` : ""}
-                              ${src.hdr ? `<span class="tag hdr">${esc(src.hdr)}</span>` : ""}
-                            </div>
-                            <div class="source-text">
-                              <span class="source-file">${esc(src.label_line)}</span>
-                              <span class="source-meta dim">${esc(src.addon)}${src.size ? `<span class="tnum">, ${esc(src.size)}</span>` : ""}</span>
-                            </div>
-                            <span class="source-go">${goIcon}</span>
-                          </button>
-                          ${
-                            src.playable && !src.saved_kind
-                              ? iconBtn({
-                                  label: "Download for offline playback",
-                                  icon: icons.download,
-                                  cls: "small",
-                                  attrs: `data-save-from-chooser="${src.index}"`,
-                                })
-                              : ""
-                          }
-                          ${iconBtn({
-                            label: open ? "Hide details" : "Details",
-                            icon: icons.info,
-                            cls: "small",
-                            pressed: open,
-                            attrs: `data-expand-src="${idx}"`,
-                          })}
-                          ${
-                            open
-                              ? `<div class="source-details">
-                                  ${src.name ? `<p>${esc(src.name)}</p>` : ""}
-                                  ${src.description ? `<p class="dim">${esc(src.description)}</p>` : ""}
-                                  ${src.filename ? `<p class="dim">${esc(src.filename)}</p>` : ""}
-                                </div>`
-                              : ""
-                          }
-                        </div>`;
-                      })
-                      .join("")}
-                  </div>
+                  <div id="chooser-rows-slot">${renderChooserRowsHtml(filtered, list.length)}</div>
                 `
             }
           </div>
@@ -958,9 +1051,17 @@ export function mountTitle(container, mediaInput, shell) {
         ? "Pick ONE reference release below to lock bingeGroup & fallback release tags across all missing episodes."
         : "Pick a stream and destination below to archive this video for offline playback.";
 
-      const list = dlState.sources || [];
-      const activeIdx = list.length > 0 ? Math.min(dlState.selectedIdx, list.length - 1) : 0;
-      const sel = list[activeIdx] || null;
+      const allList = dlState.sources || [];
+      const dlAddons = [];
+      const dlAddonCounts = new Map();
+      for (const s of allList) {
+        if (!s.addon) continue;
+        if (!dlAddonCounts.has(s.addon)) dlAddons.push(s.addon);
+        dlAddonCounts.set(s.addon, (dlAddonCounts.get(s.addon) || 0) + 1);
+      }
+      const list = filterSourceList(allList, dlQuery, dlAddon);
+      const activeIdx = allList.length > 0 ? Math.min(dlState.selectedIdx, allList.length - 1) : 0;
+      const sel = allList[activeIdx] || null;
       const destWord = dlState.target ? "Cloud" : "Local";
       const confirmLabel = isBatch
         ? `Queue ${dlState.missingCount} Episode(s) to ${destWord}`
@@ -1026,14 +1127,38 @@ export function mountTitle(container, mediaInput, shell) {
             ${dlState.error ? `<div class="notice glass" role="alert"><span class="warn-icon">${icons.alert}</span><span>${esc(dlState.error)}</span></div>` : ""}
 
             ${
+              dlState.status === "ready" && allList.length > 0
+                ? `<div class="source-filters dl-source-filters">
+                    <div class="source-filter-search">
+                      <span class="sub-search-icon" aria-hidden="true">${icons.search}</span>
+                      <input id="dl-filter-input" type="search" placeholder="Filter words…" aria-label="Filter streams by words" value="${esc(dlQuery)}" autocomplete="off" spellcheck="false" />
+                      ${dlQuery ? `<button type="button" class="bare sub-search-clear" aria-label="Clear filter" data-clear-dl-q="1">${icons.close}</button>` : ""}
+                    </div>
+                    <select id="dl-addon-select" class="select-field source-addon-select" aria-label="Filter by add-on">
+                      <option value="" ${!dlAddon ? "selected" : ""}>All add-ons (${allList.length})</option>
+                      ${dlAddons
+                        .map(
+                          (a) =>
+                            `<option value="${esc(a)}" ${dlAddon === a ? "selected" : ""}>${esc(a)} (${dlAddonCounts.get(a)})</option>`
+                        )
+                        .join("")}
+                    </select>
+                  </div>`
+                : ""
+            }
+
+            ${
               dlState.status === "loading"
                 ? `<div class="rows"><div class="row skeleton-row"></div><div class="row skeleton-row"></div><div class="row skeleton-row"></div></div>`
-                : list.length === 0
+                : allList.length === 0
                 ? `<p class="dim">No downloadable streams available for this title.</p>`
+                : list.length === 0
+                ? `<p class="dim">No streams match your filter.</p>`
                 : `<div class="dl-stream-list" role="radiogroup" aria-label="Available streams">
                     ${list
-                      .map((src, idx) => {
-                        const isSel = idx === activeIdx;
+                      .map((src) => {
+                        const realIdx = allList.indexOf(src);
+                        const isSel = realIdx === activeIdx;
                         const descLines = (src.description || "")
                           .split("\n")
                           .map((s) => s.trim())
@@ -1044,7 +1169,7 @@ export function mountTitle(container, mediaInput, shell) {
                           if (src.size) statParts.push(`💾 ${src.size}`);
                           if (src.indexer) statParts.push(`⚙ ${src.indexer}`);
                         }
-                        return `<button type="button" class="${isSel ? "dl-stream-card on" : "dl-stream-card"}" role="radio" aria-checked="${isSel ? "true" : "false"}" data-dl-select-idx="${idx}">
+                        return `<button type="button" class="${isSel ? "dl-stream-card on" : "dl-stream-card"}" role="radio" aria-checked="${isSel ? "true" : "false"}" data-dl-select-idx="${realIdx}">
                           <div class="dl-card-top">
                             <div class="dl-card-addon">
                               <span class="dl-addon-name">${esc(src.addon)}</span>
@@ -1080,6 +1205,67 @@ export function mountTitle(container, mediaInput, shell) {
     }
 
     modalSlot.innerHTML = html;
+
+    const chooserFilterInput = modalSlot.querySelector("#chooser-filter-input");
+    if (chooserFilterInput) {
+      chooserFilterInput.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape") e.stopPropagation();
+      });
+      chooserFilterInput.addEventListener("input", () => {
+        chooserQuery = chooserFilterInput.value;
+        const list = chooserSources.sources || [];
+        const filtered = filterSourceList(list, chooserQuery, chooserAddon);
+        const rowsSlot = modalSlot.querySelector("#chooser-rows-slot");
+        const countSlot = modalSlot.querySelector("#chooser-count-slot");
+        const clearSlot = modalSlot.querySelector("#chooser-clear-slot");
+        if (rowsSlot) rowsSlot.innerHTML = renderChooserRowsHtml(filtered, list.length);
+        if (countSlot) countSlot.textContent = chooserCountText(filtered.length, list.length);
+        if (clearSlot) {
+          clearSlot.innerHTML = chooserQuery
+            ? `<button type="button" class="bare sub-search-clear" aria-label="Clear filter" data-clear-chooser-q="1">${icons.close}</button>`
+            : "";
+        }
+      });
+    }
+
+    const chooserAddonSel = modalSlot.querySelector("#chooser-addon-select");
+    if (chooserAddonSel) {
+      chooserAddonSel.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape") e.stopPropagation();
+      });
+      chooserAddonSel.addEventListener("change", () => {
+        chooserAddon = chooserAddonSel.value;
+        renderModals();
+      });
+    }
+
+    const dlFilterInput = modalSlot.querySelector("#dl-filter-input");
+    if (dlFilterInput) {
+      dlFilterInput.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape") e.stopPropagation();
+      });
+      dlFilterInput.addEventListener("input", () => {
+        const pos = dlFilterInput.selectionStart;
+        dlQuery = dlFilterInput.value;
+        renderModals();
+        const nextEl = modalSlot.querySelector("#dl-filter-input");
+        if (nextEl) {
+          nextEl.focus();
+          if (typeof pos === "number") nextEl.setSelectionRange(pos, pos);
+        }
+      });
+    }
+
+    const dlAddonSel = modalSlot.querySelector("#dl-addon-select");
+    if (dlAddonSel) {
+      dlAddonSel.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape") e.stopPropagation();
+      });
+      dlAddonSel.addEventListener("change", () => {
+        dlAddon = dlAddonSel.value;
+        renderModals();
+      });
+    }
 
     const targetSelect = modalSlot.querySelector("#dl-target-select");
     if (targetSelect) {
@@ -1183,6 +1369,11 @@ export function mountTitle(container, mediaInput, shell) {
       renderBodyOnly();
     })
     .catch(() => {});
+
+  function modalSlotFocus(sel) {
+    const el = container.querySelector(sel);
+    if (el) el.focus();
+  }
 
   // Delegated click handler
   async function onClick(ev) {
@@ -1358,12 +1549,17 @@ export function mountTitle(container, mediaInput, shell) {
       return;
     }
 
-    // Chooser interactions
-    const expandBtn = ev.target.closest("[data-expand-src]");
-    if (expandBtn) {
-      const i = parseInt(expandBtn.getAttribute("data-expand-src"), 10);
-      chooserExpandedIdx = chooserExpandedIdx === i ? null : i;
+    // Chooser & Download filter clear buttons
+    if (ev.target.closest("[data-clear-chooser-q]")) {
+      chooserQuery = "";
       renderModals();
+      modalSlotFocus("#chooser-filter-input");
+      return;
+    }
+    if (ev.target.closest("[data-clear-dl-q]")) {
+      dlQuery = "";
+      renderModals();
+      modalSlotFocus("#dl-filter-input");
       return;
     }
 

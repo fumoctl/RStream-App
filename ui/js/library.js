@@ -24,6 +24,8 @@ const FILTERS = [
 ];
 
 let libSnapshot = null;
+let savedLibFilter = "all";
+let savedLibQuery = "";
 
 function matchesFilter(filterId, item) {
   const m = item.media || item.seen?.media || item;
@@ -75,8 +77,8 @@ function downloadStatusText(job) {
 
 export function mountLibrary(container, shell) {
   let disposed = false;
-  let filter = "all";
-  let query = "";
+  let filter = savedLibFilter;
+  let query = savedLibQuery;
   let pageLimit = 100;
   let goneKeys = new Set();
   let armedForgetKey = null;
@@ -387,7 +389,7 @@ export function mountLibrary(container, shell) {
       <div class="lib-filters" id="lib-tabs" role="tablist" aria-label="Filter library"></div>
       <div class="lib-search">
         <span class="sub-search-icon" aria-hidden="true">${icons.search}</span>
-        <input id="lib-search-input" type="search" placeholder="Filter library…" aria-label="Filter library" value="" />
+        <input id="lib-search-input" type="search" placeholder="Filter library…" aria-label="Filter library" value="${esc(query)}" />
         <span id="lib-clear-slot"></span>
       </div>
     </div>
@@ -397,6 +399,7 @@ export function mountLibrary(container, shell) {
   const searchInput = container.querySelector("#lib-search-input");
   searchInput.addEventListener("input", () => {
     query = searchInput.value;
+    savedLibQuery = query;
     renderBody();
   });
   searchInput.addEventListener("keydown", (e) => e.stopPropagation());
@@ -405,11 +408,13 @@ export function mountLibrary(container, shell) {
     const tabBtn = ev.target.closest("[data-lib-filter]");
     if (tabBtn) {
       filter = tabBtn.getAttribute("data-lib-filter");
+      savedLibFilter = filter;
       renderBody();
       return;
     }
     if (ev.target.closest("[data-lib-clear]")) {
       query = "";
+      savedLibQuery = "";
       searchInput.value = "";
       renderBody();
       return;

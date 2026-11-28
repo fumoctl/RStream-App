@@ -43,6 +43,10 @@ export function ambientUrl(url) {
   return url;
 }
 
+export function isFilmKind(kind) {
+  return kind === "movie" || String(kind || "").endsWith(".movie");
+}
+
 export function typeLabel(kind) {
   if (kind === "movie") return "Film";
   if (kind === "series") return "Series";

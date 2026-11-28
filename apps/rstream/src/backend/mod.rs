@@ -995,12 +995,20 @@ pub async fn title_meta(media: &Media) -> Result<TitleMeta> {
                 candidates.push(imdb);
             }
         }
-        for cid in &candidates {
-            for addon in &installed {
-                if addon_supports_meta(addon, &media.kind, cid) {
-                    let aurl = s(addon, "manifest_url");
-                    if let Ok(found) = exec(json!({"op":"meta","type":media.kind,"id":cid,"addon_url":aurl})).await {
-                        return Ok(found);
+        let mut kind_candidates = vec![media.kind.clone()];
+        if media.kind.ends_with(".series") {
+            kind_candidates.push("series".into());
+        } else if media.kind.ends_with(".movie") {
+            kind_candidates.push("movie".into());
+        }
+        for k in &kind_candidates {
+            for cid in &candidates {
+                for addon in &installed {
+                    if addon_supports_meta(addon, k, cid) {
+                        let aurl = s(addon, "manifest_url");
+                        if let Ok(found) = exec(json!({"op":"meta","type":k,"id":cid,"addon_url":aurl})).await {
+                            return Ok(found);
+                        }
                     }
                 }
             }
@@ -1086,9 +1094,101 @@ pub async fn feedback(media: &Media, value: i64) -> Result<()> {
 
 // ---------------------------------------------------------------- search
 
+fn opaque_addon_tag(url: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut h);
+    format!("a{:016x}", h.finish())
+}
+
+fn catalog_is_searchable(c: &Value) -> bool {
+    let has_search = c["extra"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|e| e["name"] == "search"))
+        || c["extraSupported"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|e| e == "search"))
+        || c["extraRequired"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|e| e == "search"));
+    if !has_search {
+        return false;
+    }
+    let bad_req_obj = c["extra"].as_array().is_some_and(|a| {
+        a.iter()
+            .any(|e| e["isRequired"] == true && e["name"].as_str() != Some("search"))
+    });
+    let bad_req_arr = c["extraRequired"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|e| e.as_str() != Some("search")));
+    !bad_req_obj && !bad_req_arr
+}
+
+pub fn search_catalog_label(catalog_name: &str, catalog_type: &str) -> String {
+    let t_lbl = type_label(catalog_type);
+    let cname = catalog_name.trim();
+    if cname.is_empty()
+        || cname.eq_ignore_ascii_case(catalog_type)
+        || cname.eq_ignore_ascii_case(&t_lbl)
+    {
+        t_lbl
+    } else {
+        format!("{cname} – {t_lbl}")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SearchCatalogDef {
+    pub key: String,
+    pub addon: String,
+    pub catalog_id: String,
+    pub catalog_name: String,
+    pub catalog_type: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SearchGroup {
+    pub def: SearchCatalogDef,
+    pub items: Vec<Media>,
+}
+
+pub async fn searchable_catalogs() -> Vec<SearchCatalogDef> {
+    let Ok(v) = exec(json!({"op":"addons"})).await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for addon in v["addons"].as_array().into_iter().flatten() {
+        let addon_name = s(addon, "name");
+        let addon_url = s(addon, "manifest_url");
+        let tag = opaque_addon_tag(&addon_url);
+        for c in addon["catalogs"].as_array().into_iter().flatten() {
+            if !catalog_is_searchable(c) {
+                continue;
+            }
+            let ctype = s(c, "type");
+            let cid = s(c, "id");
+            if ctype.is_empty() || cid.is_empty() {
+                continue;
+            }
+            let cname = s(c, "name");
+            out.push(SearchCatalogDef {
+                key: format!("{tag}|{ctype}|{cid}"),
+                addon: addon_name.clone(),
+                catalog_id: cid,
+                label: search_catalog_label(&cname, &ctype),
+                catalog_name: cname,
+                catalog_type: ctype,
+            });
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct SearchOutcome {
     pub results: Vec<(String, Media)>,
+    pub groups: Vec<SearchGroup>,
     pub failed: Vec<String>,
     pub catalogs: usize,
 }
@@ -1100,10 +1200,62 @@ pub async fn search(query: String) -> Result<SearchOutcome> {
     for group in v.get("groups").and_then(Value::as_array).into_iter().flatten() {
         out.catalogs += 1;
         let addon = s(group, "addon_name");
-        if group.get("error").is_some() && !out.failed.contains(&addon) { out.failed.push(addon.clone()); }
-        // The first add-on to list a title keeps it.
-        for m in metas(group, &s(group, "addon_url")) {
-            if seen.insert(m.key()) { out.results.push((addon.clone(), m)); }
+        let addon_url = s(group, "addon_url");
+        let ctype = s(group, "type");
+        let cid = s(group, "catalog_id");
+        let cname = s(group, "catalog_name");
+        if group.get("error").is_some() && !out.failed.contains(&addon) {
+            out.failed.push(addon.clone());
+        }
+
+        let raw_items: Vec<Media> = group
+            .get("metas")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let mut parsed = Media::from_json(m, &addon_url)?;
+                if m.get("type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .is_empty()
+                    && !ctype.is_empty()
+                {
+                    parsed.kind = ctype.clone();
+                }
+                if matches!(parsed.kind.as_str(), "movie" | "series") {
+                    parsed = remote_db::canonicalize_catalog_media(parsed);
+                }
+                Some(parsed)
+            })
+            .collect();
+
+        let mut group_seen = HashSet::new();
+        let mut group_items: Vec<Media> = raw_items
+            .into_iter()
+            .filter(|m| group_seen.insert(format!("{}|{}", m.kind, m.id)))
+            .collect();
+        group_items.sort_by_key(|m| search_rank(&query, &m.name));
+
+        for m in &group_items {
+            if seen.insert(m.key()) {
+                out.results.push((addon.clone(), m.clone()));
+            }
+        }
+
+        if !group_items.is_empty() {
+            out.groups.push(SearchGroup {
+                def: SearchCatalogDef {
+                    key: format!("{}|{}|{}", opaque_addon_tag(&addon_url), ctype, cid),
+                    addon,
+                    catalog_id: cid,
+                    label: search_catalog_label(&cname, &ctype),
+                    catalog_name: cname,
+                    catalog_type: ctype,
+                },
+                items: group_items,
+            });
         }
     }
     out.results = rank_search_results(&query, out.results);
@@ -1892,6 +2044,18 @@ mod autoplay_bench {
     }
 
     /// The app's developer benchmark (`dev_autoplay`) on BENCH_LIST: every title cold, then fetched ahead.
+    #[test]
+    fn formats_native_stremio_search_catalog_labels() {
+        assert_eq!(search_catalog_label("Movies Search", "movie"), "Movies Search – Movie");
+        assert_eq!(search_catalog_label("Series Search", "series"), "Series Search – Series");
+        assert_eq!(
+            search_catalog_label("Anime Series Search", "anime.series"),
+            "Anime Series Search – Anime.series"
+        );
+        assert_eq!(search_catalog_label("", "library"), "Library");
+        assert_eq!(search_catalog_label("Movie", "movie"), "Movie");
+    }
+
     #[test]
     fn parses_episodes_with_strings_number_alias_and_id_fallback() {
         let meta = json!({
