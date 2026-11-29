@@ -1524,9 +1524,10 @@ export function mountSettings(container, shell) {
     render();
   });
 
+  let probePollBusy = false;
   probePollTimer = setInterval(async () => {
-    if (disposed) return;
-    if (!probeStatus.active && !leakMagnet.trim()) return;
+    if (disposed || probePollBusy || !probeStatus.active) return;
+    probePollBusy = true;
     try {
       const next = await invoke("torrent_leak_probe_status");
       if (disposed) return;
@@ -1535,7 +1536,10 @@ export function mountSettings(container, shell) {
         const slot = container.querySelector("#leak-status-slot");
         if (slot) slot.innerHTML = renderLeakStatusHtml();
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      probePollBusy = false;
+    }
   }, 500);
 
   return {

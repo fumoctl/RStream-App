@@ -550,8 +550,28 @@ pub fn cancel_download(key: &str) {
 }
 
 pub fn cancel_all_downloads() {
-    let keys: Vec<String> = active_downloads().into_iter().map(|p| p.key).collect();
-    for k in keys { cancel_download(&k); }
+    let mut cancelled_keys = Vec::new();
+    let mut snapshot = None;
+    if let Ok(mut g) = ACTIVE_DOWNLOADS.lock() {
+        if let Some(map) = g.as_mut() {
+            for (k, mut job) in map.drain() {
+                job.keep_partial.store(false, Ordering::SeqCst);
+                job.stop_flag.store(true, Ordering::SeqCst);
+                job.stop_token.cancel();
+                job.attempt_id = job.attempt_id.wrapping_add(1);
+                cancelled_keys.push(k);
+            }
+            snapshot = Some(serialize_queue_locked(map));
+        }
+    }
+    if let Some(items) = snapshot {
+        persist_queue_snapshot(items);
+    }
+    let dir = downloads_dir();
+    for k in cancelled_keys {
+        cleanup_job_partials(&dir, &k);
+    }
+    notify_background_activity(true);
 }
 
 pub fn remove_download(id_or_key: &str) -> Result<()> {
@@ -769,32 +789,58 @@ pub fn queue_batch_with_lock(
     let missing = missing_episodes_for_batch_target(media, episodes, target);
     let lock = StreamMatcherLock::from_source(&reference_source);
     let mut queued = 0usize;
+    let mut last_snapshot = None;
     for ep in missing {
-        let res = if ep.id == reference_ep.id {
+        let spec = if ep.id == reference_ep.id {
+            let key = download_key_for_media(media, &ep.id);
             let title = format!("{} {}", media.name, ep.label());
-            let sub = subtitle_for_source(&reference_source);
+            let subtitle = subtitle_for_source(&reference_source);
             let hint = episode_code_hint(ep.season, ep.number);
-            let ep_hint = (!hint.is_empty()).then_some(hint).or_else(|| Some(ep.id.clone()));
-            save_source(
-                media.clone(),
-                ep.id.clone(),
+            let episode_hint = (!hint.is_empty()).then_some(hint).or_else(|| Some(ep.id.clone()));
+            JobSpec {
+                key,
+                media: media.clone(),
+                video_id: ep.id,
+                episode_hint,
                 title,
-                sub,
-                reference_source.clone(),
-                ep_hint,
-                target.clone(),
-            )
+                subtitle,
+                source: Some(reference_source.clone()),
+                matcher_lock: None,
+                target: target.clone(),
+            }
         } else {
-            save_episode_with_lock(media.clone(), ep, lock.clone(), target.clone())
+            let key = download_key_for_media(media, &ep.id);
+            let title = format!("{} {}", media.name, ep.label());
+            let hint = episode_code_hint(ep.season, ep.number);
+            let episode_hint = (!hint.is_empty()).then_some(hint).or_else(|| Some(ep.id.clone()));
+            JobSpec {
+                key,
+                media: media.clone(),
+                video_id: ep.id,
+                episode_hint,
+                title,
+                subtitle: lock.quality.clone().unwrap_or_else(|| lock.addon.clone()),
+                source: None,
+                matcher_lock: Some(lock.clone()),
+                target: target.clone(),
+            }
         };
-        if res.is_ok() {
+        if let Ok(snap) = enqueue_job_inner(spec, false) {
             queued += 1;
+            last_snapshot = Some(snap);
         }
+    }
+    if let Some(snap) = last_snapshot {
+        persist_queue_snapshot(snap);
     }
     queued
 }
 
 fn enqueue_job(spec: JobSpec) -> Result<()> {
+    enqueue_job_inner(spec, true).map(|_| ())
+}
+
+fn enqueue_job_inner(spec: JobSpec, persist_now: bool) -> Result<Vec<Value>> {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_token = CancellationToken::new();
     let keep_partial = Arc::new(AtomicBool::new(false));
@@ -837,9 +883,12 @@ fn enqueue_job(spec: JobSpec) -> Result<()> {
     if cleanup_old {
         cleanup_job_partials(&downloads_dir(), &spec.key);
     }
-    persist_queue_snapshot(snapshot);
+    if persist_now {
+        persist_queue_snapshot(snapshot.clone());
+    }
     notify_background_activity(true);
-    spawn_job_worker(spec, attempt_id, stop_flag, stop_token, keep_partial)
+    spawn_job_worker(spec, attempt_id, stop_flag, stop_token, keep_partial)?;
+    Ok(snapshot)
 }
 
 fn spawn_job_worker(
@@ -2429,5 +2478,65 @@ mod tests {
         let _ = rstream_rclone::delete_remote("vault_2");
         *TEST_DOWNLOADS_ROOT.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn downloads_epoch_tracks_mutations_and_batch_cancel_clears_queue() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("rstream-dl-epoch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("downloads")).unwrap();
+        *TEST_DOWNLOADS_ROOT.lock().unwrap() = Some(dir.clone());
+        if let Ok(mut g) = ACTIVE_DOWNLOADS.lock() {
+            *g = Some(HashMap::new());
+        }
+
+        let e0 = remote_db::downloads_epoch();
+        assert_eq!(remote_db::downloads_epoch(), e0);
+
+        let local_f = dir.join("downloads/ep1.mkv");
+        std::fs::write(&local_f, b"video").unwrap();
+        let show = Media::from_json(&json!({"id": "tt0903747", "type": "series", "name": "Breaking Bad"}), CANONICAL_ADDON).unwrap();
+        remote_db::upsert_download_entry(DownloadEntry {
+            id: String::new(),
+            key: String::new(),
+            media: show.clone(),
+            video_id: "tt0903747:1:1".into(),
+            title: "Breaking Bad S1 E1".into(),
+            subtitle: "1080p".into(),
+            path: local_f,
+            remote: None,
+            bytes: 5,
+            downloaded_at: 1_700_000_000,
+        })
+        .unwrap();
+        let e1 = remote_db::downloads_epoch();
+        assert!(e1 > e0, "upsert must advance downloads_epoch");
+        assert_eq!(remote_db::downloads_epoch(), e1, "read-only checks must not advance downloads_epoch");
+
+        remove_download("series|tt0903747|tt0903747:1:1").unwrap();
+        let e2 = remote_db::downloads_epoch();
+        assert!(e2 > e1, "delete must advance downloads_epoch");
+
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let eps = vec![
+                Episode { id: "tt0903747:1:2".into(), season: 1, number: 2, title: "E2".into(), thumbnail: String::new(), overview: String::new(), released: String::new() },
+                Episode { id: "tt0903747:1:3".into(), season: 1, number: 3, title: "E3".into(), thumbnail: String::new(), overview: String::new(), released: String::new() },
+            ];
+            let src = source_of("TestAddon", &json!({"title": "[Grp] Breaking Bad S01E02 1080p", "url": "http://127.0.0.1:9/ep.mkv"}));
+            let queued = queue_batch_with_lock(&show, &eps[0], src, &eps, &SaveTarget::Local);
+            assert_eq!(queued, 2);
+            let persisted: Value = serde_json::from_str(&std::fs::read_to_string(downloads_queue_path()).unwrap()).unwrap();
+            assert_eq!(persisted.as_array().unwrap().len(), 2);
+
+            cancel_all_downloads();
+            assert!(active_downloads().is_empty());
+            let after: Value = serde_json::from_str(&std::fs::read_to_string(downloads_queue_path()).unwrap()).unwrap();
+            assert!(after.as_array().unwrap().is_empty());
+        });
+
+        *TEST_DOWNLOADS_ROOT.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

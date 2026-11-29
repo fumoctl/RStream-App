@@ -601,6 +601,7 @@ fn migrate_legacy_json_once(conn: &Connection) -> Result<()> {
     }
     let migrated = legacy_path.with_extension("json.migrated");
     let _ = std::fs::rename(&legacy_path, migrated);
+    bump_downloads_epoch();
     Ok(())
 }
 
@@ -643,6 +644,16 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<DownloadEntr
         bytes,
         downloaded_at,
     }))
+}
+
+static DOWNLOADS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn downloads_epoch() -> u64 {
+    DOWNLOADS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn bump_downloads_epoch() {
+    DOWNLOADS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
 // ---------------------------------------------------------------- Local CRUD + queue hooks
@@ -725,6 +736,7 @@ pub fn upsert_download_entry(mut entry: DownloadEntry) -> Result<()> {
         )?;
         trigger_background_sync(remote_name.clone());
     }
+    bump_downloads_epoch();
     Ok(())
 }
 
@@ -787,6 +799,9 @@ pub fn delete_download_entry(id_or_key: &str) -> Result<Vec<(PathBuf, Option<Str
         }
         targets.push((PathBuf::from(path_str), remote));
     }
+    if !targets.is_empty() {
+        bump_downloads_epoch();
+    }
     for r in remotes_to_sync {
         trigger_background_sync(r);
     }
@@ -807,6 +822,7 @@ pub fn purge_disconnected_remote(remote_name: &str) {
         "DELETE FROM meta WHERE substr(k, 1, ?2) = ?1",
         params![cursor_prefix, cursor_prefix.len() as i64],
     );
+    bump_downloads_epoch();
 }
 
 pub fn list_all_downloads() -> Vec<DownloadEntry> {
@@ -1226,6 +1242,9 @@ fn parse_and_apply_remote_blob(
         params![remote_name, rel_path],
     )?;
     tx.commit()?;
+    if changed > 0 {
+        bump_downloads_epoch();
+    }
     Ok((changed, covered))
 }
 

@@ -48,9 +48,10 @@ pub fn set_desktop_close_to_tray(enabled: bool) {
 pub fn set_desktop_close_to_tray(_enabled: bool) {}
 
 #[cfg(target_os = "linux")]
-fn select_connected_drm_render_node() -> Option<String> {
-    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
-    for entry in entries.flatten() {
+pub(crate) fn select_connected_drm_render_node() -> Option<String> {
+    let mut entries: Vec<_> = std::fs::read_dir("/sys/class/drm").ok()?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let Some((card, _)) = name.split_once('-') else { continue };
@@ -69,10 +70,15 @@ fn select_connected_drm_render_node() -> Option<String> {
         let Ok(drm_nodes) = std::fs::read_dir(format!("/sys/class/drm/{card}/device/drm")) else {
             continue;
         };
-        if let Some(render) = drm_nodes.flatten().find_map(|n| {
-            let s = n.file_name().to_string_lossy().into_owned();
-            s.starts_with("renderD").then_some(s)
-        }) {
+        let mut renders: Vec<String> = drm_nodes
+            .flatten()
+            .filter_map(|n| {
+                let s = n.file_name().to_string_lossy().into_owned();
+                s.starts_with("renderD").then_some(s)
+            })
+            .collect();
+        renders.sort();
+        if let Some(render) = renders.into_iter().next() {
             return Some(format!("/dev/dri/{render}"));
         }
     }
@@ -95,7 +101,7 @@ fn configure_linux_webkit_env() {
         .count();
     if render_count == 0 && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-    } else if render_count >= 2 && std::env::var_os("WEBKIT_WEB_RENDER_DEVICE_FILE").is_none() {
+    } else if render_count >= 1 && std::env::var_os("WEBKIT_WEB_RENDER_DEVICE_FILE").is_none() {
         if let Some(dev) = select_connected_drm_render_node() {
             std::env::set_var("WEBKIT_WEB_RENDER_DEVICE_FILE", &dev);
             if std::env::var_os("WEBKIT_DMABUF_RENDERER_DRM_DEVICE").is_none() {
@@ -117,6 +123,153 @@ fn configure_linux_webkit_env() {
             std::env::set_var("GTK_DATA_PREFIX", prefix);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn capture_linux_proc_threads(proc_task_dir: &std::path::Path) -> String {
+    let mut out = String::new();
+    let Ok(entries) = std::fs::read_dir(proc_task_dir) else {
+        return out;
+    };
+    let mut tids: Vec<_> = entries.flatten().collect();
+    tids.sort_by_key(|e| e.file_name());
+    for entry in tids {
+        let tid = entry.file_name().to_string_lossy().into_owned();
+        let p = entry.path();
+        let comm = std::fs::read_to_string(p.join("comm")).unwrap_or_default();
+        let wchan = std::fs::read_to_string(p.join("wchan")).unwrap_or_default();
+        let stat = std::fs::read_to_string(p.join("stat")).unwrap_or_default();
+        let state = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap_or("?");
+        out.push_str(&format!(
+            "tid={tid} comm={} state={state} wchan={}\n",
+            comm.trim(),
+            wchan.trim()
+        ));
+        if let Ok(stack) = std::fs::read_to_string(p.join("stack")) {
+            for line in stack.lines().take(12) {
+                out.push_str("  ");
+                out.push_str(line.trim());
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn capture_debugger_backtrace(pid: u32) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let pid_s = pid.to_string();
+    let candidates: &[(&str, &[&str])] = &[
+        ("eu-stack", &["-p", &pid_s]),
+        (
+            "gdb",
+            &[
+                "-batch",
+                "-n",
+                "-ex",
+                "set pagination off",
+                "-ex",
+                "thread apply all bt",
+                "-p",
+                &pid_s,
+            ],
+        ),
+    ];
+    for (bin, args) in candidates {
+        let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        else {
+            continue;
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    let Ok(out) = child.wait_with_output() else { break };
+                    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                    if !text.trim().is_empty() {
+                        return Some(text);
+                    }
+                    break;
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn start_linux_hang_watchdog() {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    };
+    use std::time::{Duration, Instant};
+
+    static START: OnceLock<Instant> = OnceLock::new();
+    static HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = || START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    HEARTBEAT_MS.store(now_ms(), Ordering::Relaxed);
+
+    gtk::glib::timeout_add_seconds_local(1, move || {
+        HEARTBEAT_MS.store(now_ms(), Ordering::Relaxed);
+        gtk::glib::ControlFlow::Continue
+    });
+
+    let _ = std::thread::Builder::new()
+        .name("rstream-hang-watch".into())
+        .spawn(move || {
+            let mut dumped_for_stall = false;
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                let age_ms = now_ms().saturating_sub(HEARTBEAT_MS.load(Ordering::Relaxed));
+                if age_ms >= 5_000 {
+                    if !dumped_for_stall {
+                        dumped_for_stall = true;
+                        let pid = std::process::id();
+                        let mut raw = format!(
+                            "UI main loop stalled for {age_ms}ms at ts={} pid={pid}\n",
+                            backend::now_secs()
+                        );
+                        raw.push_str(&capture_linux_proc_threads(std::path::Path::new(
+                            "/proc/self/task",
+                        )));
+                        if let Some(bt) = capture_debugger_backtrace(pid) {
+                            raw.push_str("--- user backtrace ---\n");
+                            raw.push_str(&bt);
+                        }
+                        let clean: String = raw
+                            .lines()
+                            .map(backend::redact_diagnostic)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let path = backend::backend_data_dir().join("last-hang.txt");
+                        let _ = backend::write_private_file(&path, clean.as_bytes());
+                        backend::dev_log(&format!(
+                            "ui_hang: GTK main loop stalled for {age_ms}ms (wrote last-hang.txt)"
+                        ));
+                    }
+                } else {
+                    dumped_for_stall = false;
+                }
+            }
+        });
 }
 
 #[cfg(not(target_os = "android"))]
@@ -271,6 +424,9 @@ fn setup_desktop_tray(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    configure_linux_webkit_env();
+
     #[cfg(not(target_os = "android"))]
     {
         let mut args: Vec<String> = std::env::args().collect();
@@ -309,8 +465,6 @@ pub fn run() {
         {
             return;
         }
-        #[cfg(target_os = "linux")]
-        configure_linux_webkit_env();
     }
 
     let builder = tauri::Builder::default()
@@ -348,6 +502,9 @@ pub fn run() {
 
                 let window = wb.build()?;
                 video::register_main_window(window);
+                video::init_opaque();
+                #[cfg(target_os = "linux")]
+                start_linux_hang_watchdog();
                 setup_desktop_tray(&handle);
                 if PENDING_RESTORE.swap(false, Ordering::SeqCst) {
                     restore_main_window();
@@ -365,8 +522,6 @@ pub fn run() {
             }
 
             let _ = backend::init();
-            #[cfg(not(target_os = "android"))]
-            video::init_opaque();
 
             commands::spawn_startup_tasks(handle);
             Ok(())
@@ -389,4 +544,26 @@ pub fn run() {
     commands::register_commands(builder)
         .run(tauri::generate_context!())
         .expect("error while running RStream Tauri application");
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_watchdog_tests {
+    use super::capture_linux_proc_threads;
+
+    #[test]
+    fn proc_thread_snapshot_parses_comm_with_spaces_and_parens() {
+        let root = std::env::temp_dir().join(format!("rstream-hang-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tdir = root.join("1001");
+        std::fs::create_dir_all(&tdir).unwrap();
+        std::fs::write(tdir.join("comm"), "WebKit (UI)\n").unwrap();
+        std::fs::write(tdir.join("wchan"), "futex_wait_queue\n").unwrap();
+        std::fs::write(tdir.join("stat"), "1001 (WebKit (UI)) D 1 1001 1001 0 -1\n").unwrap();
+        std::fs::write(tdir.join("stack"), "[<0>] futex_wait+0x12/0x40\n").unwrap();
+
+        let snap = capture_linux_proc_threads(&root);
+        assert!(snap.contains("tid=1001 comm=WebKit (UI) state=D wchan=futex_wait_queue"));
+        assert!(snap.contains("futex_wait+0x12/0x40"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

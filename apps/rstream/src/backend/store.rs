@@ -328,6 +328,14 @@ pub fn diagnostic_report() -> String {
             out.push('\n');
         }
     }
+    if let Ok(hang_text) = std::fs::read_to_string(backend().data_dir.join("last-hang.txt")) {
+        let snippet: String = hang_text.lines().take(80).map(redact_diagnostic).collect::<Vec<_>>().join("\n");
+        if !snippet.trim().is_empty() {
+            out.push_str("--- Last UI hang ---\n");
+            out.push_str(&snippet);
+            out.push('\n');
+        }
+    }
     out
 }
 

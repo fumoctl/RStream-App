@@ -75,6 +75,16 @@ function downloadStatusText(job) {
   return target;
 }
 
+function jobStateKey(st) {
+  if (typeof st === "string") return st;
+  if (st && typeof st === "object" && "Failed" in st) return `Failed:${st.Failed}`;
+  return "";
+}
+
+function activeStructureSignature(list) {
+  return (list || []).map((j) => `${j.key}|${j.title || ""}|${jobStateKey(j.state)}`).join("\n");
+}
+
 export function mountLibrary(container, shell) {
   let disposed = false;
   let filter = savedLibFilter;
@@ -83,6 +93,7 @@ export function mountLibrary(container, shell) {
   let goneKeys = new Set();
   let armedForgetKey = null;
   let pollTimer = null;
+  let pollBusy = false;
 
   let data = libSnapshot || {
     loaded: false,
@@ -92,6 +103,7 @@ export function mountLibrary(container, shell) {
     active_downloads: [],
     completed_downloads: [],
     total_completed: 0,
+    downloads_epoch: null,
     error: null,
   };
 
@@ -146,17 +158,45 @@ export function mountLibrary(container, shell) {
     </div>`;
   }
 
-  function renderBody() {
+  function syncTabs(tabsEl) {
+    tabsEl.querySelectorAll("[data-lib-filter]").forEach((btn) => {
+      const on = btn.getAttribute("data-lib-filter") === filter;
+      btn.className = on ? "pill accent small" : "pill glass small";
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+    });
+  }
+
+  function updateActiveProgressInPlace() {
+    const body = container.querySelector("#lib-content");
+    if (!body) return;
+    const byKey = new Map(
+      (data.active_downloads || []).map((j) => [j.key, downloadStatusText(j)])
+    );
+    body.querySelectorAll("[data-dl-status]").forEach((el) => {
+      const nextText = byKey.get(el.getAttribute("data-dl-status"));
+      if (typeof nextText === "string" && el.textContent !== nextText) {
+        el.textContent = nextText;
+      }
+    });
+  }
+
+  function renderBody({ resetScroll = false } = {}) {
     if (disposed) return;
+    const libRoot = container.querySelector(".library");
     const body = container.querySelector("#lib-content");
     const tabsEl = container.querySelector("#lib-tabs");
     const clearBtnSlot = container.querySelector("#lib-clear-slot");
     if (!body || !tabsEl) return;
 
-    tabsEl.innerHTML = FILTERS.map(
-      (opt) =>
-        `<button type="button" class="${filter === opt.id ? "pill accent small" : "pill glass small"}" role="tab" aria-selected="${filter === opt.id ? "true" : "false"}" data-lib-filter="${opt.id}">${esc(opt.label)}</button>`
-    ).join("");
+    if (libRoot) {
+      if (data.loaded) delete libRoot.dataset.loading;
+      else libRoot.dataset.loading = "1";
+    }
+
+    const pageEl = container.closest(".page");
+    const prevScroll = pageEl ? pageEl.scrollTop : 0;
+
+    syncTabs(tabsEl);
 
     if (clearBtnSlot) {
       clearBtnSlot.innerHTML = query.trim()
@@ -206,9 +246,9 @@ export function mountLibrary(container, shell) {
               const isRunningOrQueued = st === "Running" || st === "Queued";
               const isPaused = st === "Paused";
               const isFailed = st && typeof st === "object" && "Failed" in st;
-              return `<div class="addon-row glass">
+              return `<div class="addon-row glass" data-dl-active-row="${esc(job.key)}">
                 <span class="addon-name">${esc(job.title)}</span>
-                <span class="dim tnum addon-offers">${esc(downloadStatusText(job))}</span>
+                <span class="dim tnum addon-offers" data-dl-status="${esc(job.key)}">${esc(downloadStatusText(job))}</span>
                 <span class="topbar-spacer"></span>
                 ${
                   isRunningOrQueued
@@ -357,6 +397,13 @@ export function mountLibrary(container, shell) {
     }
 
     body.innerHTML = html;
+    if (pageEl) {
+      if (resetScroll) {
+        pageEl.scrollTop = 0;
+      } else if (prevScroll > 0) {
+        pageEl.scrollTop = prevScroll;
+      }
+    }
   }
 
   async function refreshAll() {
@@ -371,6 +418,7 @@ export function mountLibrary(container, shell) {
         active_downloads: res.active_downloads || [],
         completed_downloads: res.completed_downloads || [],
         total_completed: res.total_completed || 0,
+        downloads_epoch: typeof res.downloads_epoch === "number" ? res.downloads_epoch : null,
         error: null,
       };
       libSnapshot = data;
@@ -383,10 +431,13 @@ export function mountLibrary(container, shell) {
     }
   }
 
-  container.innerHTML = `<div class="library">
+  container.innerHTML = `<div class="library"${data.loaded ? "" : ' data-loading="1"'}>
     <h1 class="display title">Library</h1>
     <div class="lib-toolbar">
-      <div class="lib-filters" id="lib-tabs" role="tablist" aria-label="Filter library"></div>
+      <div class="lib-filters" id="lib-tabs" role="tablist" aria-label="Filter library">${FILTERS.map(
+        (opt) =>
+          `<button type="button" class="${filter === opt.id ? "pill accent small" : "pill glass small"}" role="tab" aria-selected="${filter === opt.id ? "true" : "false"}" data-lib-filter="${opt.id}">${esc(opt.label)}</button>`
+      ).join("")}</div>
       <div class="lib-search">
         <span class="sub-search-icon" aria-hidden="true">${icons.search}</span>
         <input id="lib-search-input" type="search" placeholder="Filter library…" aria-label="Filter library" value="${esc(query)}" />
@@ -407,9 +458,11 @@ export function mountLibrary(container, shell) {
   function onClick(ev) {
     const tabBtn = ev.target.closest("[data-lib-filter]");
     if (tabBtn) {
-      filter = tabBtn.getAttribute("data-lib-filter");
+      const nextFilter = tabBtn.getAttribute("data-lib-filter");
+      if (nextFilter === filter) return;
+      filter = nextFilter;
       savedLibFilter = filter;
-      renderBody();
+      renderBody({ resetScroll: true });
       return;
     }
     if (ev.target.closest("[data-lib-clear]")) {
@@ -434,6 +487,7 @@ export function mountLibrary(container, shell) {
           data.active_downloads = res.active || [];
           data.completed_downloads = res.completed || [];
           data.total_completed = res.total || 0;
+          if (typeof res.epoch === "number") data.downloads_epoch = res.epoch;
           renderBody();
         })
         .catch(() => {});
@@ -513,19 +567,44 @@ export function mountLibrary(container, shell) {
   refreshAll();
 
   pollTimer = setInterval(async () => {
-    if (disposed) return;
+    if (disposed || pollBusy) return;
+    pollBusy = true;
     try {
-      const res = await invoke("downloads_poll");
+      const res = await invoke("downloads_poll", {
+        knownEpoch: data.downloads_epoch ?? null,
+      });
       if (disposed) return;
-      const prevJson = JSON.stringify([data.active_downloads, data.total_completed]);
-      const nextJson = JSON.stringify([res.active || [], res.total || 0]);
-      if (prevJson !== nextJson) {
-        data.active_downloads = res.active || [];
+      const nextActive = res.active || [];
+      const nextEpoch =
+        typeof res.epoch === "number" ? res.epoch : data.downloads_epoch;
+      const completedChanged =
+        !res.unchanged_completed &&
+        (nextEpoch !== data.downloads_epoch ||
+          (res.total || 0) !== data.total_completed);
+      const prevActiveJson = JSON.stringify(data.active_downloads);
+      const nextActiveJson = JSON.stringify(nextActive);
+      if (!completedChanged && prevActiveJson === nextActiveJson) {
+        return;
+      }
+      const sameStructure =
+        !completedChanged &&
+        activeStructureSignature(data.active_downloads) ===
+          activeStructureSignature(nextActive);
+      data.active_downloads = nextActive;
+      if (!res.unchanged_completed) {
         data.completed_downloads = res.completed || [];
         data.total_completed = res.total || 0;
+        data.downloads_epoch = nextEpoch;
+      }
+      if (sameStructure) {
+        updateActiveProgressInPlace();
+      } else {
         renderBody();
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      pollBusy = false;
+    }
   }, 1000);
 
   return {

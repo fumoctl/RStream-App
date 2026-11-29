@@ -14,6 +14,8 @@ static ATTACHED_SESSION: AtomicUsize = AtomicUsize::new(0);
 static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
 #[cfg(not(target_os = "android"))]
 static MAIN_WINDOW: OnceLock<tauri::WebviewWindow> = OnceLock::new();
+#[cfg(target_os = "windows")]
+static CACHED_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 pub fn register_app(handle: tauri::AppHandle) {
     let _ = APP_HANDLE.set(handle);
@@ -25,6 +27,10 @@ pub fn app_handle() -> Option<&'static tauri::AppHandle> {
 
 #[cfg(not(target_os = "android"))]
 pub fn register_main_window(window: tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    if let Ok(h) = window.hwnd() {
+        CACHED_HWND.store(h.0 as isize, Ordering::Release);
+    }
     let _ = MAIN_WINDOW.set(window);
 }
 
@@ -137,8 +143,14 @@ mod imp {
 
     #[cfg(target_os = "windows")]
     pub fn window_hwnd() -> Option<isize> {
+        let cached = CACHED_HWND.load(Ordering::Acquire);
+        if cached != 0 {
+            return Some(cached);
+        }
         let win = main_window()?;
-        win.hwnd().ok().map(|h| h.0 as isize)
+        let raw = win.hwnd().ok().map(|h| h.0 as isize)?;
+        CACHED_HWND.store(raw, Ordering::Release);
+        Some(raw)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -292,7 +304,8 @@ mod imp {
                     if let Ok(id) = CStr::from_ptr(id_ptr).to_str() {
                         if matches!(
                             id,
-                            "PropagateDamagingInformation"
+                            "CollectDamage"
+                                | "PropagateDamagingInformation"
                                 | "UseDamagingInformationForCompositing"
                                 | "UnifyDamagedRegions"
                         ) {
@@ -364,49 +377,58 @@ mod imp {
         let live = live.clone();
         #[cfg(target_os = "linux")]
         {
-            let Some(win) = main_window() else {
+            if main_window().is_none() {
                 live.mark_ready();
                 return;
-            };
-            let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
-            let live_cb = live.clone();
-            if win
-                .with_webview(move |wv| {
-                    use gtk::prelude::*;
-                    let inner = wv.inner();
-                    let web: gtk::Widget = inner.clone().upcast();
-                    if let Some(gtk_win) =
-                        web.toplevel().and_then(|t| t.downcast::<gtk::Window>().ok())
-                    {
-                        let vbox = web.parent().and_then(|p| p.downcast::<gtk::Box>().ok());
-                        let h = Host {
-                            window: gtk_win,
-                            web: web.clone(),
-                            vbox,
-                        };
-                        if veylo_video_surface::attach(&h, live_cb.clone()).is_some() {
-                            clear_webkit_bg_rgba(&inner);
-                        }
-                        for &ms in &[150u64, 450] {
-                            let w = web.clone();
-                            gtk::glib::timeout_add_local_once(
-                                std::time::Duration::from_millis(ms),
-                                move || {
-                                    if let Some(p) = w.parent() {
-                                        p.queue_draw();
-                                    } else {
-                                        w.queue_draw();
-                                    }
-                                },
-                            );
-                        }
-                    }
-                    live_cb.mark_ready();
-                })
-                .is_err()
-            {
-                live.mark_ready();
             }
+            let live_cb = live.clone();
+            on_ui_thread(move || {
+                set_surface_bg_on_ui((0, 0, 0, 0));
+                let Some(win) = main_window() else {
+                    live_cb.mark_ready();
+                    return;
+                };
+                if win
+                    .with_webview({
+                        let live_cb = live_cb.clone();
+                        move |wv| {
+                            use gtk::prelude::*;
+                            let inner = wv.inner();
+                            let web: gtk::Widget = inner.clone().upcast();
+                            if let Some(gtk_win) =
+                                web.toplevel().and_then(|t| t.downcast::<gtk::Window>().ok())
+                            {
+                                let vbox = web.parent().and_then(|p| p.downcast::<gtk::Box>().ok());
+                                let h = Host {
+                                    window: gtk_win,
+                                    web: web.clone(),
+                                    vbox,
+                                };
+                                if veylo_video_surface::attach(&h, live_cb.clone()).is_some() {
+                                    clear_webkit_bg_rgba(&inner);
+                                }
+                                for &ms in &[150u64, 450] {
+                                    let w = web.clone();
+                                    gtk::glib::timeout_add_local_once(
+                                        std::time::Duration::from_millis(ms),
+                                        move || {
+                                            if let Some(p) = w.parent() {
+                                                p.queue_draw();
+                                            } else {
+                                                w.queue_draw();
+                                            }
+                                        },
+                                    );
+                                }
+                            }
+                            live_cb.mark_ready();
+                        }
+                    })
+                    .is_err()
+                {
+                    live_cb.mark_ready();
+                }
+            });
         }
         #[cfg(not(target_os = "linux"))]
         on_ui_thread(move || {

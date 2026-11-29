@@ -10,8 +10,8 @@
 /* The active tab's name fades in as the pill arrives. */
 .dock-tab.on span { animation: arrive .2s ease-out; }
 
-/* Skip off-screen shelf & section layout/paint in WebView for silky scrolling. */
-.shelf, .lib-section { content-visibility: auto; contain-intrinsic-size: auto 340px; }
+/* Skip off-screen shelf layout/paint in WebView for silky scrolling. */
+.shelf { content-visibility: auto; contain-intrinsic-size: auto 340px; }
 
 /* Episodes: a grid of tiles; clean translucent surface without per-tile live backdrop-filter blur. */
 .ep-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; margin-top: 16px; }

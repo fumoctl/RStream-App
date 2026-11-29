@@ -297,7 +297,53 @@ fn candidate_library_paths() -> Vec<(String, bool)> {
     paths
 }
 
+/// JavaScriptCore on Linux suspends mutator threads for GC via `SIGUSR1` (or `JSC_SIGNAL_FOR_GC`)
+/// without `SA_ONSTACK` and aborts suspension if `%rsp` is on an alternate signal stack.
+/// Loading Go's `c-shared` runtime (`initsig`) wraps existing handlers with `SA_ONSTACK`, which
+/// causes WebKitGTK's UI-process JSC GC to livelock on its first collection (~2 min into playback).
+#[cfg(target_os = "linux")]
+fn jsc_gc_signal() -> c_int {
+    std::env::var("JSC_SIGNAL_FOR_GC")
+        .ok()
+        .and_then(|v| v.trim().parse::<c_int>().ok())
+        .filter(|&s| s > 0 && s < 64)
+        .unwrap_or(libc::SIGUSR1)
+}
+
+#[cfg(target_os = "linux")]
+fn preserve_signal_without_onstack<T>(sig: c_int, f: impl FnOnce() -> T) -> T {
+    unsafe {
+        let mut prev: libc::sigaction = std::mem::zeroed();
+        let had_prev = libc::sigaction(sig, std::ptr::null(), &mut prev) == 0;
+        let out = f();
+        if had_prev && (prev.sa_flags & libc::SA_ONSTACK) == 0 {
+            let _ = libc::sigaction(sig, &prev, std::ptr::null_mut());
+        }
+        out
+    }
+}
+
 fn load_and_initialize() -> std::result::Result<Librclone, String> {
+    let run = || {
+        #[cfg(target_os = "linux")]
+        {
+            preserve_signal_without_onstack(jsc_gc_signal(), load_and_initialize_inner)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            load_and_initialize_inner()
+        }
+    };
+    // Run dlopen + RcloneInitialize off the caller thread so GTK/WebKit's main thread never enters cgo.
+    std::thread::Builder::new()
+        .name("rstream-go-init".into())
+        .spawn(run)
+        .map_err(|e| format!("failed to spawn go init thread: {e}"))?
+        .join()
+        .map_err(|_| "go init thread panicked".to_string())?
+}
+
+fn load_and_initialize_inner() -> std::result::Result<Librclone, String> {
     let mut errors = Vec::new();
     for (candidate, check_exists) in candidate_library_paths() {
         if check_exists && !Path::new(&candidate).exists() {
@@ -2203,6 +2249,25 @@ mod tests {
             "expected browser error detail in `{err_msg}`"
         );
 
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn jsc_gc_signal_preserves_non_altstack_handler_across_go_init() -> Result<()> {
+        let _serial = lock_rclone_test();
+        let conf_tmp = TempDir::new("conf-jsc-sig")?;
+        init(&conf_tmp.path().join("rclone.conf"))?;
+
+        unsafe {
+            let mut cur: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(jsc_gc_signal(), std::ptr::null(), &mut cur), 0);
+            assert_eq!(
+                cur.sa_flags & libc::SA_ONSTACK,
+                0,
+                "Go c-shared init must not leave SA_ONSTACK on JSC's GC signal"
+            );
+        }
         Ok(())
     }
 }

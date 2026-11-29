@@ -53,7 +53,8 @@ function installShellMotionObservers() {
     const tp = p && p.querySelector(".title-page");
     if (tp) tp.style.setProperty("--hero-y", Math.min(320, Math.max(0, y)) + "px");
     const s = screenOf(p);
-    if (s && p) savedScroll[s] = y;
+    const el = s && p && p.querySelector("." + s);
+    if (s && p && (!el || !el.dataset.loading)) savedScroll[s] = y;
   };
   document.addEventListener(
     "scroll",
@@ -77,7 +78,7 @@ function installShellMotionObservers() {
     }
     const s = screenOf(p);
     const el = s && p.querySelector("." + s);
-    if (el && !el.dataset.restored) {
+    if (el && !el.dataset.restored && !el.dataset.loading) {
       el.dataset.restored = "1";
       if (savedScroll[s]) p.scrollTop = savedScroll[s];
       sync();

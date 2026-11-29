@@ -981,22 +981,28 @@ pub fn spawn_startup_tasks(_app: tauri::AppHandle) {
 
 #[tauri::command]
 pub async fn app_bootstrap() -> Result<Value, String> {
-    backend::init().map_err(|e| format!("{e:#}"))?;
-    let settings = backend::load_settings();
-    let (insets_top, insets_bottom) = {
-        #[cfg(target_os = "android")]
-        {
-            crate::android::system_bar_insets().unwrap_or((24.0, 24.0))
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            (0.0_f32, 0.0_f32)
-        }
-    };
-    let screen = display::screen();
-    let (screen_title, screen_about) = display::summary(screen, settings.hdr_output);
+    let (settings, insets_top, insets_bottom, screen_title, screen_about, history) =
+        tokio::task::spawn_blocking(|| -> Result<_, String> {
+            backend::init().map_err(|e| format!("{e:#}"))?;
+            let settings = backend::load_settings();
+            let (insets_top, insets_bottom) = {
+                #[cfg(target_os = "android")]
+                {
+                    crate::android::system_bar_insets().unwrap_or((24.0, 24.0))
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    (0.0_f32, 0.0_f32)
+                }
+            };
+            let screen = display::screen();
+            let (screen_title, screen_about) = display::summary(screen, settings.hdr_output);
+            let history = backend::load_history();
+            Ok((settings, insets_top, insets_bottom, screen_title, screen_about, history))
+        })
+        .await
+        .map_err(|e| format!("{e}"))??;
     let addons_ov = addons::overview().await;
-    let history = backend::load_history();
     let last_played = backend::recent_viewing(4)
         .await
         .ok()
@@ -1174,26 +1180,38 @@ pub async fn search_titles(query: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub fn search_history_remember_query(query: String) -> backend::History {
-    let mut h = backend::load_history();
-    if query.trim().chars().count() >= 2 {
-        backend::remember_query(&mut h, &query);
-    }
-    h
+pub async fn search_history_remember_query(query: String) -> Result<backend::History, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut h = backend::load_history();
+        if query.trim().chars().count() >= 2 {
+            backend::remember_query(&mut h, &query);
+        }
+        h
+    })
+    .await
+    .map_err(|e| format!("{e}"))
 }
 
 #[tauri::command]
-pub fn search_history_remember_item(media: backend::Media) -> backend::History {
-    let mut h = backend::load_history();
-    backend::remember_item(&mut h, &media);
-    h
+pub async fn search_history_remember_item(media: backend::Media) -> Result<backend::History, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut h = backend::load_history();
+        backend::remember_item(&mut h, &media);
+        h
+    })
+    .await
+    .map_err(|e| format!("{e}"))
 }
 
 #[tauri::command]
-pub fn search_history_clear() -> backend::History {
-    let mut h = backend::load_history();
-    backend::clear_history(&mut h);
-    h
+pub async fn search_history_clear() -> Result<backend::History, String> {
+    tokio::task::spawn_blocking(|| {
+        let mut h = backend::load_history();
+        backend::clear_history(&mut h);
+        h
+    })
+    .await
+    .map_err(|e| format!("{e}"))
 }
 
 #[tauri::command]
@@ -1384,8 +1402,15 @@ pub async fn library_view() -> Result<Value, String> {
             })
         })
         .collect();
-    let active_downloads = backend::active_downloads();
-    let (completed_downloads, total_completed) = backend::list_downloads_paged("", 500, 0);
+    let (active_downloads, completed_downloads, total_completed, downloads_epoch) =
+        tokio::task::spawn_blocking(|| {
+            let epoch = backend::downloads_epoch();
+            let active = backend::active_downloads();
+            let (completed, total) = backend::list_downloads_paged("", 500, 0);
+            (active, completed, total, epoch)
+        })
+        .await
+        .map_err(|e| format!("{e}"))?;
 
     Ok(json!({
         "now": now,
@@ -1394,6 +1419,7 @@ pub async fn library_view() -> Result<Value, String> {
         "active_downloads": active_downloads,
         "completed_downloads": completed_downloads,
         "total_completed": total_completed,
+        "downloads_epoch": downloads_epoch,
     }))
 }
 
@@ -1551,11 +1577,17 @@ pub async fn resume_media(media: backend::Media) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn play_offline_entry(entry_id: String) -> Result<(), String> {
-    let (entries, _) = backend::list_downloads_paged("", 2000, 0);
-    let entry = entries
-        .into_iter()
-        .find(|e| e.id == entry_id || e.key == entry_id)
-        .ok_or_else(|| "Saved download entry not found".to_owned())?;
+    let (entry, lock) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let (entries, _) = backend::list_downloads_paged("", 2000, 0);
+        let entry = entries
+            .into_iter()
+            .find(|e| e.id == entry_id || e.key == entry_id)
+            .ok_or_else(|| "Saved download entry not found".to_owned())?;
+        let lock = backend::load_binge_lock(&entry.media);
+        Ok((entry, lock))
+    })
+    .await
+    .map_err(|e| format!("{e}"))??;
 
     let resume = if backend::in_progress(&entry.media)
         && (entry.media.last_video_id.as_deref() == Some(entry.video_id.as_str())
@@ -1591,7 +1623,6 @@ pub async fn play_offline_entry(entry_id: String) -> Result<(), String> {
         .as_ref()
         .map(|(id, _)| (entry.media.kind.clone(), id.clone()));
     let next_label = after.as_ref().and_then(|(_, l)| l.clone());
-    let lock = backend::load_binge_lock(&entry.media);
 
     let url = backend::download_stream_url(&entry)
         .await
@@ -1629,23 +1660,7 @@ pub async fn play_offline_entry(entry_id: String) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-pub fn play_demo() {
-    let _ = bump_ticket();
-    launch_play_request(
-        PlayRequest {
-            title: "Sintel".into(),
-            subtitle: "Blender Foundation · CC-BY Test Stream".into(),
-            url: backend::DEMO_STREAM.into(),
-            ..Default::default()
-        },
-        None,
-        None,
-    );
-}
-
-#[tauri::command]
-pub fn cancel_playback() {
+fn stop_playback_blocking() {
     let _ = bump_ticket();
     backend::stop_torrent();
     if let Ok(mut g) = ACTIVE_LIVE.lock() {
@@ -1657,7 +1672,39 @@ pub fn cancel_playback() {
 }
 
 #[tauri::command]
-pub fn player_action(action: String, payload: Value) -> Result<Value, String> {
+pub async fn play_demo() -> Result<(), String> {
+    tokio::task::spawn_blocking(|| {
+        let _ = bump_ticket();
+        launch_play_request(
+            PlayRequest {
+                title: "Sintel".into(),
+                subtitle: "Blender Foundation · CC-BY Test Stream".into(),
+                url: backend::DEMO_STREAM.into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+    })
+    .await
+    .map_err(|e| format!("{e}"))
+}
+
+#[tauri::command]
+pub async fn cancel_playback() -> Result<(), String> {
+    tokio::task::spawn_blocking(stop_playback_blocking)
+        .await
+        .map_err(|e| format!("{e}"))
+}
+
+#[tauri::command]
+pub async fn player_action(action: String, payload: Value) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || player_action_blocking(action, payload))
+        .await
+        .map_err(|e| format!("{e}"))?
+}
+
+fn player_action_blocking(action: String, payload: Value) -> Result<Value, String> {
     match action.as_str() {
         "set_fullscreen" => {
             let on = payload["on"].as_bool().unwrap_or(false);
@@ -1790,7 +1837,7 @@ pub fn player_action(action: String, payload: Value) -> Result<Value, String> {
         "next_episode" => live.finish(Finish::Next),
         "another_source" => live.finish(Finish::Another),
         "retry" => live.retry(),
-        "close" => cancel_playback(),
+        "close" => stop_playback_blocking(),
         "run_mpv_command" => {
             let cmd = payload["command"].as_str().unwrap_or("");
             live.run_mpv_command(cmd).map_err(|e| format!("{e:#}"))?;
@@ -1809,19 +1856,23 @@ pub fn player_action(action: String, payload: Value) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub fn player_details() -> Result<Vec<(String, String)>, String> {
-    let live = ACTIVE_LIVE
-        .lock()
-        .map_err(|_| "lock poisoned".to_owned())?
-        .clone()
-        .ok_or_else(|| "No active player".to_owned())?;
-    let s = live.state();
-    let facts = crate::engine::facts(&live, &s);
-    let hw = crate::engine::hardware(&s);
-    Ok(player_rules::details(&live, &s, &facts, hw.as_deref())
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v))
-        .collect())
+pub async fn player_details() -> Result<Vec<(String, String)>, String> {
+    tokio::task::spawn_blocking(|| {
+        let live = ACTIVE_LIVE
+            .lock()
+            .map_err(|_| "lock poisoned".to_owned())?
+            .clone()
+            .ok_or_else(|| "No active player".to_owned())?;
+        let s = live.state();
+        let facts = crate::engine::facts(&live, &s);
+        let hw = crate::engine::hardware(&s);
+        Ok(player_rules::details(&live, &s, &facts, hw.as_deref())
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("{e}"))?
 }
 
 #[tauri::command]
@@ -1875,98 +1926,114 @@ pub async fn player_load_online_subtitle(
 // ================================================================ mpv.conf / input.conf / GLSL Shaders
 
 #[tauri::command]
-pub fn mpv_config_load() -> Result<Value, String> {
-    let dir = rstream_mpv_config::MpvConfigDir::open_or_seed(backend::mpv_config_dir())
-        .map_err(|e| format!("{e:#}"))?;
-    let mpv_conf = dir.read_mpv_conf().unwrap_or_default();
-    let input_conf = dir.read_input_conf().unwrap_or_default();
-    let bindings = dir.parse_input_conf().unwrap_or_default();
-    let shaders = dir.list_shaders();
+pub async fn mpv_config_load() -> Result<Value, String> {
+    tokio::task::spawn_blocking(|| {
+        let dir = rstream_mpv_config::MpvConfigDir::open_or_seed(backend::mpv_config_dir())
+            .map_err(|e| format!("{e:#}"))?;
+        let mpv_conf = dir.read_mpv_conf().unwrap_or_default();
+        let input_conf = dir.read_input_conf().unwrap_or_default();
+        let bindings = dir.parse_input_conf().unwrap_or_default();
+        let shaders = dir.list_shaders();
 
-    // Group `input.conf` bindings by category so touch / mouse / TV users get an interactive
-    // categorized dropdown menu alongside keyboard shortcuts!
-    let mut group_order: Vec<String> = Vec::new();
-    let mut grouped: HashMap<String, Vec<rstream_mpv_config::MenuAction>> = HashMap::new();
-    for b in &bindings {
-        if !grouped.contains_key(&b.action.group) {
-            group_order.push(b.action.group.clone());
+        // Group `input.conf` bindings by category so touch / mouse / TV users get an interactive
+        // categorized dropdown menu alongside keyboard shortcuts!
+        let mut group_order: Vec<String> = Vec::new();
+        let mut grouped: HashMap<String, Vec<rstream_mpv_config::MenuAction>> = HashMap::new();
+        for b in &bindings {
+            if !grouped.contains_key(&b.action.group) {
+                group_order.push(b.action.group.clone());
+            }
+            grouped
+                .entry(b.action.group.clone())
+                .or_default()
+                .push(b.action.clone());
         }
-        grouped
-            .entry(b.action.group.clone())
-            .or_default()
-            .push(b.action.clone());
-    }
-    let menu_groups: Vec<Value> = group_order
-        .into_iter()
-        .map(|g| {
-            let items = grouped.remove(&g).unwrap_or_default();
-            json!({ "group": g, "items": items })
-        })
-        .collect();
+        let menu_groups: Vec<Value> = group_order
+            .into_iter()
+            .map(|g| {
+                let items = grouped.remove(&g).unwrap_or_default();
+                json!({ "group": g, "items": items })
+            })
+            .collect();
 
-    Ok(json!({
-        "mpv_dir": dir.dir().to_string_lossy(),
-        "shaders_dir": dir.shaders_dir().to_string_lossy(),
-        "mpv_conf": mpv_conf,
-        "input_conf": input_conf,
-        "bindings": bindings,
-        "menu_groups": menu_groups,
-        "shaders": shaders,
-    }))
+        Ok(json!({
+            "mpv_dir": dir.dir().to_string_lossy(),
+            "shaders_dir": dir.shaders_dir().to_string_lossy(),
+            "mpv_conf": mpv_conf,
+            "input_conf": input_conf,
+            "bindings": bindings,
+            "menu_groups": menu_groups,
+            "shaders": shaders,
+        }))
+    })
+    .await
+    .map_err(|e| format!("{e}"))?
 }
 
 #[tauri::command]
-pub fn mpv_config_save(mpv_conf: String, input_conf: String) -> Result<Value, String> {
-    let dir = rstream_mpv_config::MpvConfigDir::open_or_seed(backend::mpv_config_dir())
-        .map_err(|e| format!("{e:#}"))?;
-    dir.write_mpv_conf(&mpv_conf).map_err(|e| format!("{e:#}"))?;
-    dir.write_input_conf(&input_conf)
-        .map_err(|e| format!("{e:#}"))?;
-    let parsed_mpv = dir.parse_mpv_conf().map_err(|e| format!("{e:#}"))?;
-    let bindings = dir.parse_input_conf().map_err(|e| format!("{e:#}"))?;
-    Ok(json!({
-        "applied_options": parsed_mpv.options.len(),
-        "skipped_protected": parsed_mpv.skipped,
-        "bindings_count": bindings.len(),
-    }))
+pub async fn mpv_config_save(mpv_conf: String, input_conf: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        let dir = rstream_mpv_config::MpvConfigDir::open_or_seed(backend::mpv_config_dir())
+            .map_err(|e| format!("{e:#}"))?;
+        dir.write_mpv_conf(&mpv_conf).map_err(|e| format!("{e:#}"))?;
+        dir.write_input_conf(&input_conf)
+            .map_err(|e| format!("{e:#}"))?;
+        let parsed_mpv = dir.parse_mpv_conf().map_err(|e| format!("{e:#}"))?;
+        let bindings = dir.parse_input_conf().map_err(|e| format!("{e:#}"))?;
+        Ok(json!({
+            "applied_options": parsed_mpv.options.len(),
+            "skipped_protected": parsed_mpv.skipped,
+            "bindings_count": bindings.len(),
+        }))
+    })
+    .await
+    .map_err(|e| format!("{e}"))?
 }
 
 #[tauri::command]
-pub fn mpv_shader_upload(name: String, contents: String) -> Result<(), String> {
-    let clean: String = PathBuf::from(name.trim())
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_owned();
-    if clean.is_empty()
-        || !(clean.to_ascii_lowercase().ends_with(".glsl")
-            || clean.to_ascii_lowercase().ends_with(".hook"))
-    {
-        return Err("Shader file name must end with .glsl or .hook".into());
-    }
-    let dir = rstream_mpv_config::MpvConfigDir::open_or_seed(backend::mpv_config_dir())
-        .map_err(|e| format!("{e:#}"))?;
-    std::fs::write(dir.shaders_dir().join(clean), contents.as_bytes())
-        .map_err(|e| format!("{e}"))
+pub async fn mpv_shader_upload(name: String, contents: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let clean: String = PathBuf::from(name.trim())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned();
+        if clean.is_empty()
+            || !(clean.to_ascii_lowercase().ends_with(".glsl")
+                || clean.to_ascii_lowercase().ends_with(".hook"))
+        {
+            return Err("Shader file name must end with .glsl or .hook".into());
+        }
+        let dir = rstream_mpv_config::MpvConfigDir::open_or_seed(backend::mpv_config_dir())
+            .map_err(|e| format!("{e:#}"))?;
+        std::fs::write(dir.shaders_dir().join(clean), contents.as_bytes())
+            .map_err(|e| format!("{e}"))
+    })
+    .await
+    .map_err(|e| format!("{e}"))?
 }
 
 #[tauri::command]
-pub fn mpv_shader_delete(name: String) -> Result<(), String> {
-    let clean: String = PathBuf::from(name.trim())
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_owned();
-    if clean.is_empty() {
-        return Err("Invalid shader name".into());
-    }
-    let dir = rstream_mpv_config::MpvConfigDir::open_or_seed(backend::mpv_config_dir())
-        .map_err(|e| format!("{e:#}"))?;
-    let p = dir.shaders_dir().join(clean);
-    if p.is_file() {
-        std::fs::remove_file(p).map_err(|e| format!("{e}"))?;
-    }
-    Ok(())
+pub async fn mpv_shader_delete(name: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let clean: String = PathBuf::from(name.trim())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned();
+        if clean.is_empty() {
+            return Err("Invalid shader name".into());
+        }
+        let dir = rstream_mpv_config::MpvConfigDir::open_or_seed(backend::mpv_config_dir())
+            .map_err(|e| format!("{e:#}"))?;
+        let p = dir.shaders_dir().join(clean);
+        if p.is_file() {
+            std::fs::remove_file(p).map_err(|e| format!("{e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("{e}"))?
 }
 
 // ================================================================ Downloads (Local & Rclone Crypt)
@@ -1979,13 +2046,17 @@ fn parse_save_target(target: Option<String>) -> backend::SaveTarget {
 }
 
 #[tauri::command]
-pub fn download_missing_count(
+pub async fn download_missing_count(
     media: backend::Media,
     episodes: Vec<backend::Episode>,
     target: Option<String>,
-) -> usize {
-    let tgt = parse_save_target(target);
-    backend::missing_episodes_for_batch_target(&media, &episodes, &tgt).len()
+) -> Result<usize, String> {
+    tokio::task::spawn_blocking(move || {
+        let tgt = parse_save_target(target);
+        backend::missing_episodes_for_batch_target(&media, &episodes, &tgt).len()
+    })
+    .await
+    .map_err(|e| format!("{e}"))
 }
 
 #[tauri::command]
@@ -2010,54 +2081,58 @@ pub async fn download_save_single(
             found
         }
     };
-    let tgt = parse_save_target(target);
-    let sub_parts: Vec<String> = [src.quality.map(str::to_owned), src.hdr.map(str::to_owned)]
-        .into_iter()
-        .flatten()
-        .collect();
-    let subtitle = if sub_parts.is_empty() {
-        src.addon.clone()
-    } else {
-        sub_parts.join(" ")
-    };
+    tokio::task::spawn_blocking(move || {
+        let tgt = parse_save_target(target);
+        let sub_parts: Vec<String> = [src.quality.map(str::to_owned), src.hdr.map(str::to_owned)]
+            .into_iter()
+            .flatten()
+            .collect();
+        let subtitle = if sub_parts.is_empty() {
+            src.addon.clone()
+        } else {
+            sub_parts.join(" ")
+        };
 
-    if let Some(ep) = episode {
-        let hint = backend::episode_code_hint(ep.season, ep.number);
-        let ep_hint = (!hint.is_empty())
-            .then_some(hint)
-            .or_else(|| Some(ep.id.clone()));
-        let full_title = format!("{} {}", media.name, ep.label());
-        backend::save_source(
-            media,
-            ep.id.clone(),
-            full_title,
-            subtitle,
-            src,
-            ep_hint,
-            tgt.clone(),
-        )
-        .map_err(|e| format!("{e:#}"))?;
-        Ok(format!(
-            "Saving {} to {} — see Library → Downloads.",
-            ep.label(),
-            tgt.label()
-        ))
-    } else {
-        backend::save_source(
-            media.clone(),
-            media.id,
-            media.name,
-            subtitle,
-            src,
-            None,
-            tgt.clone(),
-        )
-        .map_err(|e| format!("{e:#}"))?;
-        Ok(format!(
-            "Saving to {} — see Library → Downloads.",
-            tgt.label()
-        ))
-    }
+        if let Some(ep) = episode {
+            let hint = backend::episode_code_hint(ep.season, ep.number);
+            let ep_hint = (!hint.is_empty())
+                .then_some(hint)
+                .or_else(|| Some(ep.id.clone()));
+            let full_title = format!("{} {}", media.name, ep.label());
+            backend::save_source(
+                media,
+                ep.id.clone(),
+                full_title,
+                subtitle,
+                src,
+                ep_hint,
+                tgt.clone(),
+            )
+            .map_err(|e| format!("{e:#}"))?;
+            Ok(format!(
+                "Saving {} to {} — see Library → Downloads.",
+                ep.label(),
+                tgt.label()
+            ))
+        } else {
+            backend::save_source(
+                media.clone(),
+                media.id,
+                media.name,
+                subtitle,
+                src,
+                None,
+                tgt.clone(),
+            )
+            .map_err(|e| format!("{e:#}"))?;
+            Ok(format!(
+                "Saving to {} — see Library → Downloads.",
+                tgt.label()
+            ))
+        }
+    })
+    .await
+    .map_err(|e| format!("{e}"))?
 }
 
 #[tauri::command]
@@ -2083,59 +2158,82 @@ pub async fn download_save_batch(
             found
         }
     };
-    let tgt = parse_save_target(target);
-    let count = backend::queue_batch_with_lock(&media, &reference_ep, src, &episodes, &tgt);
-    Ok(format!(
-        "Queued {count} episode(s) of {scope_label} to {} — see Library → Downloads.",
-        tgt.label()
-    ))
-}
-
-#[tauri::command]
-pub fn download_control(action: String, key: Option<String>) -> Result<Value, String> {
-    match action.as_str() {
-        "pause" => {
-            if let Some(k) = key.as_deref() {
-                backend::pause_download(k);
-            }
-        }
-        "pause_all" => backend::pause_all_downloads(),
-        "resume" => {
-            if let Some(k) = key.as_deref() {
-                backend::resume_download(k).map_err(|e| format!("{e:#}"))?;
-            }
-        }
-        "cancel" => {
-            if let Some(k) = key.as_deref() {
-                backend::cancel_download(k);
-            }
-        }
-        "cancel_all" => backend::cancel_all_downloads(),
-        "remove_entry" => {
-            if let Some(k) = key.as_deref() {
-                backend::remove_download(k).map_err(|e| format!("{e:#}"))?;
-            }
-        }
-        other => return Err(format!("Unknown download action: {other}")),
-    }
-    let active = backend::active_downloads();
-    let (completed, total) = backend::list_downloads_paged("", 500, 0);
-    Ok(json!({
-        "active": active,
-        "completed": completed,
-        "total": total,
-    }))
-}
-
-#[tauri::command]
-pub fn downloads_poll() -> Value {
-    let active = backend::active_downloads();
-    let (completed, total) = backend::list_downloads_paged("", 500, 0);
-    json!({
-        "active": active,
-        "completed": completed,
-        "total": total,
+    tokio::task::spawn_blocking(move || {
+        let tgt = parse_save_target(target);
+        let count = backend::queue_batch_with_lock(&media, &reference_ep, src, &episodes, &tgt);
+        Ok(format!(
+            "Queued {count} episode(s) of {scope_label} to {} — see Library → Downloads.",
+            tgt.label()
+        ))
     })
+    .await
+    .map_err(|e| format!("{e}"))?
+}
+
+#[tauri::command]
+pub async fn download_control(action: String, key: Option<String>) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        match action.as_str() {
+            "pause" => {
+                if let Some(k) = key.as_deref() {
+                    backend::pause_download(k);
+                }
+            }
+            "pause_all" => backend::pause_all_downloads(),
+            "resume" => {
+                if let Some(k) = key.as_deref() {
+                    backend::resume_download(k).map_err(|e| format!("{e:#}"))?;
+                }
+            }
+            "cancel" => {
+                if let Some(k) = key.as_deref() {
+                    backend::cancel_download(k);
+                }
+            }
+            "cancel_all" => backend::cancel_all_downloads(),
+            "remove_entry" => {
+                if let Some(k) = key.as_deref() {
+                    backend::remove_download(k).map_err(|e| format!("{e:#}"))?;
+                }
+            }
+            other => return Err(format!("Unknown download action: {other}")),
+        }
+        let epoch = backend::downloads_epoch();
+        let active = backend::active_downloads();
+        let (completed, total) = backend::list_downloads_paged("", 500, 0);
+        Ok(json!({
+            "active": active,
+            "completed": completed,
+            "total": total,
+            "epoch": epoch,
+        }))
+    })
+    .await
+    .map_err(|e| format!("{e}"))?
+}
+
+#[tauri::command]
+pub async fn downloads_poll(known_epoch: Option<u64>) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        let epoch = backend::downloads_epoch();
+        let active = backend::active_downloads();
+        if known_epoch == Some(epoch) {
+            return json!({
+                "active": active,
+                "epoch": epoch,
+                "unchanged_completed": true,
+            });
+        }
+        let (completed, total) = backend::list_downloads_paged("", 500, 0);
+        json!({
+            "active": active,
+            "completed": completed,
+            "total": total,
+            "epoch": epoch,
+        })
+    })
+    .await
+    .map_err(|e| format!("{e}"))
 }
 
 // ================================================================ Settings, Add-ons, VPN, Rclone
@@ -2161,68 +2259,72 @@ pub struct SettingsPatch {
 }
 
 #[tauri::command]
-pub fn update_app_settings(patch: SettingsPatch) -> backend::Settings {
-    let sync_touched = patch.sync_remote.is_some() || patch.sync_profile.is_some();
-    let updated = backend::update_settings(|cfg| {
-        if let Some(v) = patch.better_posters {
-            cfg.better_posters = v;
-        }
-        if patch.clear_tmdb_key == Some(true) {
-            cfg.tmdb_key = None;
-        } else if let Some(k) = patch.tmdb_key {
-            let trimmed = k.trim();
-            cfg.tmdb_key = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-        }
-        if let Some(l) = patch.stream_language {
-            if addons::language(&l).is_some() {
-                cfg.stream_language = Some(l);
+pub async fn update_app_settings(patch: SettingsPatch) -> Result<backend::Settings, String> {
+    tokio::task::spawn_blocking(move || {
+        let sync_touched = patch.sync_remote.is_some() || patch.sync_profile.is_some();
+        let updated = backend::update_settings(|cfg| {
+            if let Some(v) = patch.better_posters {
+                cfg.better_posters = v;
             }
+            if patch.clear_tmdb_key == Some(true) {
+                cfg.tmdb_key = None;
+            } else if let Some(k) = patch.tmdb_key {
+                let trimmed = k.trim();
+                cfg.tmdb_key = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            }
+            if let Some(l) = patch.stream_language {
+                if addons::language(&l).is_some() {
+                    cfg.stream_language = Some(l);
+                }
+            }
+            if let Some(v) = patch.hdr_output {
+                cfg.hdr_output = v;
+            }
+            if let Some(v) = patch.sub_scale {
+                cfg.sub_scale = v.clamp(0.6, 2.0);
+            }
+            if let Some(v) = patch.sub_pos {
+                cfg.sub_pos = v.clamp(70, 100);
+            }
+            if let Some(v) = patch.sub_bg {
+                cfg.sub_bg = v;
+            }
+            if let Some(v) = patch.auto_next {
+                cfg.auto_next = v;
+            }
+            if let Some(v) = patch.torrent_killswitch {
+                cfg.torrent_killswitch = v;
+            }
+            if let Some(iface) = patch.torrent_bind_interface {
+                let t = iface.trim();
+                cfg.torrent_bind_interface = (!t.is_empty()).then(|| t.to_owned());
+            }
+            if let Some(dst) = patch.default_save_target {
+                let t = dst.trim();
+                cfg.default_save_target = (!t.is_empty() && t != "local").then(|| t.to_owned());
+            }
+            if let Some(n) = patch.max_parallel_downloads {
+                cfg.max_parallel_downloads = n.clamp(1, 6);
+            }
+            if let Some(v) = patch.close_to_tray {
+                cfg.close_to_tray = v;
+                crate::set_desktop_close_to_tray(v);
+            }
+            if let Some(rem) = patch.sync_remote {
+                let t = rem.trim();
+                cfg.sync_remote = (!t.is_empty()).then(|| t.to_owned());
+            }
+            if let Some(prof) = patch.sync_profile {
+                cfg.sync_profile = backend::sanitize_profile_name(&prof);
+            }
+        });
+        if sync_touched {
+            backend::trigger_profile_sync_now();
         }
-        if let Some(v) = patch.hdr_output {
-            cfg.hdr_output = v;
-        }
-        if let Some(v) = patch.sub_scale {
-            cfg.sub_scale = v.clamp(0.6, 2.0);
-        }
-        if let Some(v) = patch.sub_pos {
-            cfg.sub_pos = v.clamp(70, 100);
-        }
-        if let Some(v) = patch.sub_bg {
-            cfg.sub_bg = v;
-        }
-        if let Some(v) = patch.auto_next {
-            cfg.auto_next = v;
-        }
-        if let Some(v) = patch.torrent_killswitch {
-            cfg.torrent_killswitch = v;
-        }
-        if let Some(iface) = patch.torrent_bind_interface {
-            let t = iface.trim();
-            cfg.torrent_bind_interface = (!t.is_empty()).then(|| t.to_owned());
-        }
-        if let Some(dst) = patch.default_save_target {
-            let t = dst.trim();
-            cfg.default_save_target = (!t.is_empty() && t != "local").then(|| t.to_owned());
-        }
-        if let Some(n) = patch.max_parallel_downloads {
-            cfg.max_parallel_downloads = n.clamp(1, 6);
-        }
-        if let Some(v) = patch.close_to_tray {
-            cfg.close_to_tray = v;
-            crate::set_desktop_close_to_tray(v);
-        }
-        if let Some(rem) = patch.sync_remote {
-            let t = rem.trim();
-            cfg.sync_remote = (!t.is_empty()).then(|| t.to_owned());
-        }
-        if let Some(prof) = patch.sync_profile {
-            cfg.sync_profile = backend::sanitize_profile_name(&prof);
-        }
-    });
-    if sync_touched {
-        backend::trigger_profile_sync_now();
-    }
-    updated
+        updated
+    })
+    .await
+    .map_err(|e| format!("{e}"))
 }
 
 #[tauri::command]
@@ -2233,10 +2335,14 @@ pub async fn check_tmdb_key(key: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn screen_hdr_info() -> Value {
-    let settings = backend::load_settings();
-    let (title, about) = display::summary(display::screen(), settings.hdr_output);
-    json!({ "title": title, "about": about })
+pub async fn screen_hdr_info() -> Result<Value, String> {
+    tokio::task::spawn_blocking(|| {
+        let settings = backend::load_settings();
+        let (title, about) = display::summary(display::screen(), settings.hdr_output);
+        json!({ "title": title, "about": about })
+    })
+    .await
+    .map_err(|e| format!("{e}"))
 }
 
 #[tauri::command]
@@ -2277,33 +2383,49 @@ pub async fn addons_check_updates() -> Value {
 }
 
 #[tauri::command]
-pub fn torrent_network_info() -> Value {
-    let interfaces = backend::torrent_interfaces();
-    let (android_active, android_iface) = backend::android_vpn_state();
-    let probe = backend::leak_probe_status();
-    json!({
-        "interfaces": interfaces,
-        "android_vpn_active": android_active,
-        "android_vpn_iface": android_iface,
-        "leak_probe": probe,
+pub async fn torrent_network_info() -> Result<Value, String> {
+    tokio::task::spawn_blocking(|| {
+        let interfaces = backend::torrent_interfaces();
+        let (android_active, android_iface) = backend::android_vpn_state();
+        let probe = backend::leak_probe_status();
+        json!({
+            "interfaces": interfaces,
+            "android_vpn_active": android_active,
+            "android_vpn_iface": android_iface,
+            "leak_probe": probe,
+        })
     })
+    .await
+    .map_err(|e| format!("{e}"))
 }
 
 #[tauri::command]
-pub fn torrent_leak_probe_start(magnet_uri: String) -> Result<stremio_torrent::LeakProbeStatus, String> {
-    backend::start_leak_probe(&magnet_uri).map_err(|e| format!("{e:#}"))?;
-    Ok(backend::leak_probe_status())
+pub async fn torrent_leak_probe_start(
+    magnet_uri: String,
+) -> Result<stremio_torrent::LeakProbeStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        backend::start_leak_probe(&magnet_uri).map_err(|e| format!("{e:#}"))?;
+        Ok(backend::leak_probe_status())
+    })
+    .await
+    .map_err(|e| format!("{e}"))?
 }
 
 #[tauri::command]
-pub fn torrent_leak_probe_stop() -> stremio_torrent::LeakProbeStatus {
-    backend::stop_leak_probe();
-    backend::leak_probe_status()
+pub async fn torrent_leak_probe_stop() -> Result<stremio_torrent::LeakProbeStatus, String> {
+    tokio::task::spawn_blocking(|| {
+        backend::stop_leak_probe();
+        backend::leak_probe_status()
+    })
+    .await
+    .map_err(|e| format!("{e}"))
 }
 
 #[tauri::command]
-pub fn torrent_leak_probe_status() -> stremio_torrent::LeakProbeStatus {
-    backend::leak_probe_status()
+pub async fn torrent_leak_probe_status() -> Result<stremio_torrent::LeakProbeStatus, String> {
+    tokio::task::spawn_blocking(backend::leak_probe_status)
+        .await
+        .map_err(|e| format!("{e}"))
 }
 
 #[tauri::command]
@@ -2340,24 +2462,23 @@ pub async fn rclone_import_conf(raw_ini: String) -> Result<Vec<rstream_rclone::R
 
 #[tauri::command]
 pub async fn rclone_delete_remote(name: String) -> Result<Vec<rstream_rclone::RemoteInfo>, String> {
-    let n = name.clone();
     tokio::task::spawn_blocking(move || {
-        rstream_rclone::delete_remote(&n)?;
-        backend::purge_disconnected_remote(&n);
+        rstream_rclone::delete_remote(&name)?;
+        backend::purge_disconnected_remote(&name);
+        backend::update_settings(|cfg| {
+            if cfg.default_save_target.as_deref() == Some(name.as_str()) {
+                cfg.default_save_target = None;
+            }
+            if cfg.sync_remote.as_deref() == Some(name.as_str()) {
+                cfg.sync_remote = None;
+            }
+        });
         Ok::<(), anyhow::Error>(())
     })
     .await
     .map_err(|e| format!("{e}"))?
     .map_err(|e| format!("{e:#}"))?;
 
-    backend::update_settings(|cfg| {
-        if cfg.default_save_target.as_deref() == Some(name.as_str()) {
-            cfg.default_save_target = None;
-        }
-        if cfg.sync_remote.as_deref() == Some(name.as_str()) {
-            cfg.sync_remote = None;
-        }
-    });
     backend::list_rclone_remotes()
         .await
         .map_err(|e| format!("{e:#}"))
@@ -2397,8 +2518,10 @@ pub async fn watch_history_import(raw: String) -> Result<usize, String> {
 }
 
 #[tauri::command]
-pub fn diagnostic_report() -> String {
-    backend::diagnostic_report()
+pub async fn diagnostic_report() -> Result<String, String> {
+    tokio::task::spawn_blocking(backend::diagnostic_report)
+        .await
+        .map_err(|e| format!("{e}"))
 }
 
 #[tauri::command]

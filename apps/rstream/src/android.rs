@@ -506,8 +506,12 @@ pub fn prepare_mpv() -> Result<String> {
 }
 
 pub fn attach_surface(live: &crate::engine::Live) {
-    if let Ok(slot) = SURFACE.lock() {
-        if let Some((surface, w, h)) = slot.as_ref() { give_surface(live, surface.as_obj().as_raw() as i64, *w, *h); }
+    let cur = SURFACE
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|(s, w, h)| (s.as_obj().as_raw() as i64, *w, *h)));
+    if let Some((wid, w, h)) = cur {
+        give_surface(live, wid, w, h);
     }
 }
 
@@ -524,28 +528,38 @@ fn give_surface(live: &crate::engine::Live, wid: i64, w: i32, h: i32) {
 
 #[no_mangle]
 pub extern "system" fn Java_dev_rstream_app_RStreamVideo_nativeSurface(env: JNIEnv, _class: JClass, surface: JObject, width: jint, height: jint) {
-    let Ok(mut slot) = SURFACE.lock() else { return };
     let live = crate::engine::active();
     if surface.is_null() {
+        if let Ok(mut slot) = SURFACE.lock() {
+            *slot = None;
+        }
         if let Some(live) = &live {
             let _ = live.mpv.set_property("pause", true);
             let _ = live.mpv.set_property("vo", "null");
             let _ = live.mpv.set_property("force-window", "no");
             let _ = live.mpv.set_property("wid", 0i64);
         }
-        *slot = None;
         return;
     }
-    let same = slot.as_ref().is_some_and(|(g, _, _)| env.is_same_object(g.as_obj(), &surface).unwrap_or(false));
-    if same {
-        if let Some((_, w, h)) = slot.as_mut() { *w = width; *h = height; }
-        if let Some(live) = &live { let _ = live.mpv.set_property("android-surface-size", format!("{width}x{height}").as_str()); }
-        return;
+    let action = {
+        let Ok(mut slot) = SURFACE.lock() else { return };
+        let same = slot.as_ref().is_some_and(|(g, _, _)| env.is_same_object(g.as_obj(), &surface).unwrap_or(false));
+        if same {
+            if let Some((_, w, h)) = slot.as_mut() { *w = width; *h = height; }
+            None
+        } else {
+            let Ok(global) = env.new_global_ref(&surface) else { return };
+            let wid = global.as_obj().as_raw() as i64;
+            *slot = Some((global, width, height));
+            Some(wid)
+        }
+    };
+    if let Some(live) = &live {
+        match action {
+            Some(wid) => give_surface(live, wid, width, height),
+            None => { let _ = live.mpv.set_property("android-surface-size", format!("{width}x{height}").as_str()); }
+        }
     }
-    let Ok(global) = env.new_global_ref(&surface) else { return };
-    let wid = global.as_obj().as_raw() as i64;
-    *slot = Some((global, width, height));
-    if let Some(live) = &live { give_surface(live, wid, width, height); }
 }
 
 #[no_mangle]
@@ -553,7 +567,7 @@ pub extern "system" fn Java_dev_rstream_app_RStreamVideo_nativeCommand(mut env: 
     let Ok(cmd_str) = env.get_string(&cmd) else { return };
     let cmd: String = cmd_str.into();
     let Some(live) = crate::engine::active() else { return };
-    match cmd.as_str() {
+    std::thread::spawn(move || match cmd.as_str() {
         "play" => live.set_paused(false),
         "pause" => live.set_paused(true),
         "toggle" => live.toggle_pause(),
@@ -562,7 +576,7 @@ pub extern "system" fn Java_dev_rstream_app_RStreamVideo_nativeCommand(mut env: 
         "next" if live.request.has_next => live.finish(crate::engine::Finish::Next),
         "stop" => live.finish(crate::engine::Finish::Close),
         _ => {}
-    }
+    });
 }
 
 /// One line in logcat under "rstream" and files/dev-log.txt.

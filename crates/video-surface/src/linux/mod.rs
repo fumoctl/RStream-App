@@ -106,7 +106,7 @@ unsafe fn create_render(player: &dyn Player, native: Option<(u32, *mut c_void)>,
 unsafe fn render_frame(render: *mut sys::mpv_render_context, fbo: i32, w: i32, h: i32) {
     let mut target = sys::mpv_opengl_fbo { fbo, w, h, internal_format: 0 };
     let mut flip: i32 = 1;
-    let mut block: i32 = i32::from(fbo == 0);
+    let mut block: i32 = 0;
     let mut params = [
         sys::mpv_render_param { type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_FBO, data: &mut target as *mut _ as *mut c_void },
         sys::mpv_render_param { type_: sys::mpv_render_param_type_MPV_RENDER_PARAM_FLIP_Y, data: &mut flip as *mut _ as *mut c_void },
@@ -124,6 +124,72 @@ unsafe fn render_frame(render: *mut sys::mpv_render_context, fbo: i32, w: i32, h
     }
 }
 
+/// Open a DRM render node (`O_RDWR | O_CLOEXEC`) matching the active EGL display, or the connected
+/// GPU in `/sys/class/drm`, so `mpv`'s VAAPI interop uses `vaGetDisplayDRM` instead of sharing
+/// GDK's main-thread `wl_display*` across threads.
+fn open_drm_render_node() -> Option<i32> {
+    let path = unsafe { egl_drm_render_node() }
+        .or_else(|| connected_drm_render_node(std::path::Path::new("/sys/class/drm")))
+        .unwrap_or_else(|| "/dev/dri/renderD128".into());
+    let c_path = std::ffi::CString::new(path).ok()?;
+    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    (fd >= 0).then_some(fd)
+}
+
+unsafe fn egl_drm_render_node() -> Option<String> {
+    const EGL_DEVICE_EXT: i32 = 0x322C;
+    const EGL_DRM_RENDER_NODE_FILE_EXT: i32 = 0x3277;
+
+    let get_cur = gdk_fn(c"eglGetCurrentDisplay");
+    let get_proc = gdk_fn(c"eglGetProcAddress");
+    if get_cur.is_null() || get_proc.is_null() { return None; }
+    let get_cur: unsafe extern "C" fn() -> *mut c_void = symbol(get_cur);
+    let get_proc: unsafe extern "C" fn(*const c_char) -> *mut c_void = symbol(get_proc);
+    let dpy = get_cur();
+    if dpy.is_null() { return None; }
+
+    let q_disp = get_proc(c"eglQueryDisplayAttribEXT".as_ptr());
+    let q_dev = get_proc(c"eglQueryDeviceStringEXT".as_ptr());
+    if q_disp.is_null() || q_dev.is_null() { return None; }
+    let q_disp: unsafe extern "C" fn(*mut c_void, i32, *mut isize) -> u32 = symbol(q_disp);
+    let q_dev: unsafe extern "C" fn(*mut c_void, i32) -> *const c_char = symbol(q_dev);
+
+    let mut dev: isize = 0;
+    if q_disp(dpy, EGL_DEVICE_EXT, &mut dev) == 0 || dev == 0 { return None; }
+    let node = q_dev(dev as *mut c_void, EGL_DRM_RENDER_NODE_FILE_EXT);
+    if node.is_null() { return None; }
+    let s = CStr::from_ptr(node).to_str().ok()?.trim();
+    (!s.is_empty()).then(|| s.to_owned())
+}
+
+fn connected_drm_render_node(sys_drm: &std::path::Path) -> Option<String> {
+    let mut entries: Vec<_> = std::fs::read_dir(sys_drm).ok()?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some((card, _)) = name.split_once('-') else { continue };
+        if !card.strip_prefix("card").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else { continue };
+        if status.trim() != "connected" { continue; }
+        let Ok(drm_nodes) = std::fs::read_dir(sys_drm.join(card).join("device/drm")) else { continue };
+        let mut renders: Vec<String> = drm_nodes
+            .flatten()
+            .filter_map(|n| {
+                let s = n.file_name().to_string_lossy().into_owned();
+                s.starts_with("renderD").then_some(s)
+            })
+            .collect();
+        renders.sort();
+        if let Some(render) = renders.into_iter().next() {
+            return Some(format!("/dev/dri/{render}"));
+        }
+    }
+    None
+}
+
 // ------------------------------------------------------------ GtkGLArea under the WebView
 
 mod glarea {
@@ -137,6 +203,8 @@ mod glarea {
         /// The WebKit view over it, repainted with every frame (it has its own GDK window).
         web: gtk::Widget,
         render: *mut sys::mpv_render_context,
+        /// Keeps `MPV_RENDER_PARAM_DRM_DISPLAY_V2` and its `render_fd` alive until `render` is freed.
+        drm: Option<Box<sys::mpv_opengl_drm_params_v2>>,
         /// Keeps the mpv core alive until the render context is freed (mpv requires that order).
         player: Option<Arc<dyn Player>>,
     }
@@ -212,7 +280,7 @@ mod glarea {
         };
         area.connect_render(|area, _| { draw(area); gtk::glib::Propagation::Stop });
         area.connect_unrealize(|_| free_render());
-        VIDEO.with(|v| *v.borrow_mut() = Some(Video { overlay, area, web, render: std::ptr::null_mut(), player: None }));
+        VIDEO.with(|v| *v.borrow_mut() = Some(Video { overlay, area, web, render: std::ptr::null_mut(), drm: None, player: None }));
         Ok(())
     }
 
@@ -226,23 +294,43 @@ mod glarea {
             v.area.realize();
             v.area.make_current();
             if let Some(e) = v.area.error() { return Err(format!("GL unavailable: {e}")); }
-            // The display mpv's hardware decoders share frames on: X11's, or Wayland's when this is
-            // the Wayland fallback (never ask a Wayland display for its X11 one).
-            let (getter, kind) = if wayland() {
-                (c"gdk_wayland_display_get_wl_display", sys::mpv_render_param_type_MPV_RENDER_PARAM_WL_DISPLAY)
-            } else {
-                (c"gdk_x11_display_get_xdisplay", sys::mpv_render_param_type_MPV_RENDER_PARAM_X11_DISPLAY)
-            };
-            let native = gtk::gdk::Display::default().map(|d| unsafe {
-                let f = gdk_fn(getter);
-                let p = if f.is_null() { std::ptr::null_mut() } else {
-                    let f: unsafe extern "C" fn(*mut gtk::gdk::ffi::GdkDisplay) -> *mut c_void = std::mem::transmute(f);
-                    f(d.to_glib_none().0)
-                };
-                (kind, p)
+            let mut drm = open_drm_render_node().map(|render_fd| {
+                Box::new(sys::mpv_opengl_drm_params_v2 {
+                    fd: -1,
+                    crtc_id: 0,
+                    connector_id: 0,
+                    atomic_request_ptr: std::ptr::null_mut(),
+                    render_fd,
+                })
             });
-            let render = unsafe { create_render(&**player, native, on_update, std::ptr::null_mut()) }?;
+            let native = if let Some(params) = drm.as_deref_mut() {
+                Some((
+                    sys::mpv_render_param_type_MPV_RENDER_PARAM_DRM_DISPLAY_V2,
+                    params as *mut sys::mpv_opengl_drm_params_v2 as *mut c_void,
+                ))
+            } else if !wayland() {
+                gtk::gdk::Display::default().map(|d| unsafe {
+                    let f = gdk_fn(c"gdk_x11_display_get_xdisplay");
+                    let p = if f.is_null() { std::ptr::null_mut() } else {
+                        let f: unsafe extern "C" fn(*mut gtk::gdk::ffi::GdkDisplay) -> *mut c_void = std::mem::transmute(f);
+                        f(d.to_glib_none().0)
+                    };
+                    (sys::mpv_render_param_type_MPV_RENDER_PARAM_X11_DISPLAY, p)
+                })
+            } else {
+                None
+            };
+            let render = match unsafe { create_render(&**player, native, on_update, std::ptr::null_mut()) } {
+                Ok(r) => r,
+                Err(e) => {
+                    if let Some(d) = drm.take() {
+                        if d.render_fd >= 0 { unsafe { libc::close(d.render_fd); } }
+                    }
+                    return Err(e);
+                }
+            };
             v.render = render;
+            v.drm = drm;
             v.player = Some(player.clone());
             v.area.queue_render();
             v.overlay.queue_draw();
@@ -255,10 +343,12 @@ mod glarea {
 
     fn free_render() {
         let player = VIDEO.with(|v| {
-            let mut v = v.borrow_mut();
+            let Ok(mut v) = v.try_borrow_mut() else { return None };
             let v = v.as_mut()?;
             if !v.render.is_null() {
-                v.area.make_current();
+                if v.area.is_realized() {
+                    v.area.make_current();
+                }
                 unsafe {
                     sys::mpv_render_context_set_update_callback(v.render, None, std::ptr::null_mut());
                     sys::mpv_render_context_free(v.render);
@@ -268,24 +358,41 @@ mod glarea {
                 v.overlay.queue_draw();
                 v.web.queue_draw();
             }
+            if let Some(d) = v.drm.take() {
+                if d.render_fd >= 0 { unsafe { libc::close(d.render_fd); } }
+            }
             v.player.take()
         });
         // Destroying the core waits for its threads: never on the UI thread.
         if let Some(player) = player { std::thread::spawn(move || drop(player)); }
     }
 
-    /// From mpv's threads: a frame is due. Scheduled at `HIGH_IDLE` (priority 100, ahead of
-    /// `GDK_PRIORITY_REDRAW` = 120) so `GtkGLArea`, `GtkOverlay`, and `WebKitWebView` always
-    /// repaint in the same GDK frame-clock cycle.
+    /// From mpv's threads: a frame or VO dispatch task is due. Run `mpv_render_context_update`
+    /// directly here (even when the window is occluded and GDK skips `GtkGLArea::render`) so
+    /// `mpv`'s `mp_dispatch_queue` never blocks, and only queue a redraw when a new frame exists.
     unsafe extern "C" fn on_update(_: *mut c_void) {
         if REDRAW_QUEUED.swap(true, Ordering::AcqRel) { return; }
-        gtk::glib::source::idle_add_full(gtk::glib::Priority::HIGH_IDLE, || {
+        gtk::glib::source::idle_add_full(gtk::glib::Priority::DEFAULT_IDLE, || {
             REDRAW_QUEUED.store(false, Ordering::Release);
             VIDEO.with(|v| if let Ok(v) = v.try_borrow() {
                 if let Some(v) = v.as_ref().filter(|v| !v.render.is_null()) {
-                    v.area.queue_render();
-                    v.overlay.queue_draw();
-                    v.web.queue_draw();
+                    let frame_due = if v.area.is_realized() {
+                        let prev = gtk::gdk::GLContext::current();
+                        v.area.make_current();
+                        let flags = unsafe { sys::mpv_render_context_update(v.render) };
+                        match prev {
+                            Some(ctx) => ctx.make_current(),
+                            None => gtk::gdk::GLContext::clear_current(),
+                        }
+                        (flags & sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64) != 0
+                    } else {
+                        true
+                    };
+                    if frame_due {
+                        v.area.queue_render();
+                        v.overlay.queue_draw();
+                        v.web.queue_draw();
+                    }
                 }
             });
             gtk::glib::ControlFlow::Break
@@ -311,5 +418,26 @@ mod glarea {
                 sys::mpv_render_context_report_swap(render);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connected_drm_render_node;
+
+    #[test]
+    fn connected_drm_node_prefers_active_output_over_headless_igpu() {
+        let root = std::env::temp_dir().join(format!("rstream-drm-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("card0/device/drm/renderD129")).unwrap();
+        std::fs::create_dir_all(root.join("card0-DP-1")).unwrap();
+        std::fs::write(root.join("card0-DP-1/status"), "disconnected\n").unwrap();
+
+        std::fs::create_dir_all(root.join("card1/device/drm/renderD128")).unwrap();
+        std::fs::create_dir_all(root.join("card1-DP-2")).unwrap();
+        std::fs::write(root.join("card1-DP-2/status"), "connected\n").unwrap();
+
+        assert_eq!(connected_drm_render_node(&root).as_deref(), Some("/dev/dri/renderD128"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

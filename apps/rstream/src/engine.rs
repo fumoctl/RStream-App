@@ -129,9 +129,32 @@ impl State {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Finish { Close, Next, Another, OtherLanguage }
 
+/// Destroys `Mpv` (`mpv_terminate_destroy`) on a detached OS thread so dropping the last `Arc<Live>`
+/// never deadlocks the GTK/Win32 UI thread or stalls Tokio workers on network teardown.
+pub struct OwnedMpv(Option<Mpv>);
+
+impl OwnedMpv {
+    fn new(mpv: Mpv) -> Self { Self(Some(mpv)) }
+}
+
+impl std::ops::Deref for OwnedMpv {
+    type Target = Mpv;
+    fn deref(&self) -> &Mpv { self.0.as_ref().expect("live mpv") }
+}
+
+impl Drop for OwnedMpv {
+    fn drop(&mut self) {
+        if let Some(mpv) = self.0.take() {
+            let _ = std::thread::Builder::new()
+                .name("rstream-mpv-drop".into())
+                .spawn(move || drop(mpv));
+        }
+    }
+}
+
 /// A playing session, shared by the engine thread, the video surface and the controls.
 pub struct Live {
-    pub mpv: Mpv,
+    pub mpv: OwnedMpv,
     pub request: PlayRequest,
     /// The screen when this session started; None where it couldn't be read (Linux).
     pub screen: Option<Screen>,
@@ -386,7 +409,7 @@ pub fn start(req: PlayRequest, events: UnboundedSender<PlayerEvent>, stop: Playe
         active_shaders,
         ..Default::default()
     });
-    let live = Arc::new(Live { mpv, request: req, screen, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual });
+    let live = Arc::new(Live { mpv: OwnedMpv::new(mpv), request: req, screen, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual });
     if let Ok(mut a) = ACTIVE.lock() { *a = Some(live.clone()); }
     let _ = events.send(PlayerEvent::Attached(LiveRef(live.clone())));
     std::thread::Builder::new().name("rstream-engine".into()).spawn(move || run(live, events, stop))?;
@@ -473,6 +496,13 @@ fn create(req: &PlayRequest, direct: bool, cfg: &backend::Settings, parsed: &rst
         #[cfg(not(any(target_os = "android", target_os = "windows")))]
         {
             o.set_property("vo", "libmpv")?;
+            o.set_property("video-timing-offset", 0.0)?;
+            #[cfg(target_os = "linux")]
+            if !parsed.options.iter().any(|(k, _)| k == "drm-device" || k == "vaapi-device") {
+                if let Some(dev) = crate::select_connected_drm_render_node() {
+                    let _ = o.set_property("drm-device", dev.as_str());
+                }
+            }
             if !user_hwdec { o.set_property("hwdec", "auto-safe")?; }
             o.set_property("demuxer-max-bytes", "256MiB")?;
         }
@@ -1142,7 +1172,7 @@ mod tests {
         ensure_c_numeric_locale();
         let mpv = Mpv::with_initializer(|o| { o.set_property("config", false)?; o.set_property("vo", "null")?; o.set_property("ao", "null")?; Ok(()) }).unwrap();
         let (state, _) = watch::channel(State::default());
-        let live = Arc::new(Live { mpv, request: PlayRequest::default(), screen: None, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual: std::sync::atomic::AtomicBool::new(false) });
+        let live = Arc::new(Live { mpv: OwnedMpv::new(mpv), request: PlayRequest::default(), screen: None, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual: std::sync::atomic::AtomicBool::new(false) });
         let stop = PlayerHandle::default();
         let live2 = live.clone();
         std::thread::spawn(move || {
@@ -1175,7 +1205,7 @@ mod tests {
             "/tmp/rstream-mpv-shader-test/shaders/b.glsl".to_string(),
         ]);
         let (state, _) = watch::channel(State { active_shaders: active, ..Default::default() });
-        let live = Live { mpv, request: PlayRequest::default(), screen: None, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual: std::sync::atomic::AtomicBool::new(false) };
+        let live = Live { mpv: OwnedMpv::new(mpv), request: PlayRequest::default(), screen: None, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual: std::sync::atomic::AtomicBool::new(false) };
         assert!(!live.toggle_shader(std::path::Path::new("/tmp/rstream-mpv-shader-test/shaders/a.glsl")).unwrap());
         assert_eq!(live.state().active_shaders, vec!["/tmp/rstream-mpv-shader-test/shaders/b.glsl".to_string()]);
         assert!(live.toggle_shader(std::path::Path::new("/tmp/rstream-mpv-shader-test/shaders/c.glsl")).unwrap());
@@ -1195,8 +1225,36 @@ mod tests {
         let mpv = Mpv::with_initializer(|o| { o.set_property("config", false)?; o.set_property("vo", "null")?; o.set_property("ao", "null")?; Ok(()) }).unwrap();
         let ass_track = Track { id: 1, audio: false, selected: true, styled: true, label: "English, ASS".into(), ..Default::default() };
         let (state, _) = watch::channel(State { direct: true, transfer: "bt.1886".into(), tracks: vec![ass_track], ..Default::default() });
-        let live = Live { mpv, request: PlayRequest::default(), screen: None, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual: std::sync::atomic::AtomicBool::new(true) };
+        let live = Live { mpv: OwnedMpv::new(mpv), request: PlayRequest::default(), screen: None, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual: std::sync::atomic::AtomicBool::new(true) };
         live.fit_subtitles(Some(1));
         assert!(live.state().direct, "manual output selection must not be overridden by fit_subtitles");
+    }
+
+    #[test]
+    fn dropping_live_on_single_thread_executor_never_blocks_caller() {
+        ensure_c_numeric_locale();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mpv = Mpv::with_initializer(|o| {
+                o.set_property("config", false)?;
+                o.set_property("vo", "null")?;
+                o.set_property("ao", "null")?;
+                Ok(())
+            })
+            .unwrap();
+            let (state, _) = watch::channel(State::default());
+            let live = Arc::new(Live {
+                mpv: OwnedMpv::new(mpv),
+                request: PlayRequest::default(),
+                screen: None,
+                state,
+                finish: Mutex::new(None),
+                ready: (Mutex::new(false), Condvar::new()),
+                direct_manual: std::sync::atomic::AtomicBool::new(false),
+            });
+            let t0 = Instant::now();
+            drop(live);
+            assert!(t0.elapsed() < Duration::from_millis(250));
+        });
     }
 }

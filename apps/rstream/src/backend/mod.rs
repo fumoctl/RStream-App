@@ -38,8 +38,9 @@ pub use downloads::*;
 pub use metadata::*;
 pub use open::*;
 pub use remote_db::{
-    list_downloads_paged, load_binge_lock, profile_sync_epoch, purge_disconnected_remote,
-    save_binge_lock, sync_profile_now, trigger_profile_sync, trigger_profile_sync_now,
+    downloads_epoch, list_downloads_paged, load_binge_lock, profile_sync_epoch,
+    purge_disconnected_remote, save_binge_lock, sync_profile_now, trigger_profile_sync,
+    trigger_profile_sync_now,
 };
 pub use sources::*;
 pub use store::*;
@@ -92,7 +93,7 @@ pub fn init() -> Result<()> {
     if BACKEND.get().is_some() { return Ok(()); }
     #[cfg(target_os = "android")]
     crate::android::tls_verifier_init();
-    let workers = std::thread::available_parallelism().map(|n| n.get().clamp(2, 4)).unwrap_or(2);
+    let workers = std::thread::available_parallelism().map(|n| n.get().clamp(4, 8)).unwrap_or(4);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .enable_all()
