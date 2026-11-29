@@ -89,7 +89,7 @@
             src = self;
             filter = path: _type:
               let rel = lib.removePrefix (toString self + "/") (toString path);
-              in !(rel == "flake.nix" || rel == "flake.lock" || rel == "README.md" || rel == ".github" || lib.hasPrefix ".github/" rel);
+              in !(rel == "flake.nix" || rel == "flake.lock" || rel == "README.md" || rel == "AGENTS.md" || rel == ".github" || lib.hasPrefix ".github/" rel);
           };
 
           mingw = pkgs.pkgsCross.mingw-msvcrt-x86_64 or pkgs.pkgsCross.mingwW64;

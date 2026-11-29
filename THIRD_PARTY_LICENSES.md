@@ -36,10 +36,16 @@ SOFTWARE.
 
 ## 2. Bundled & Linked Native and Go Components
 
-### rclone / `librclone` (MIT License)
-- **Module / Version:** `github.com/rclone/rclone v1.73.3`
-- **Corresponding Source:** <https://github.com/rclone/rclone/releases/tag/v1.73.3>
-- **Build Wrapper in This Repository:** [`tools/librclone/main.go`](tools/librclone/main.go) and [`tools/librclone/go.mod`](tools/librclone/go.mod) (`module rstream/librclone`, `go 1.26`).
+### Unified Go Engine (`goengine/`): `rclone` / `librclone` (MIT) & `anacrolix/torrent` (MPL-2.0)
+RStream builds a single `c-shared` Go library (`librclone.so` / `librclone.dll`) combining `rclone` and `anacrolix/torrent`:
+
+- **`rclone` / `librclone` (MIT License):**
+  - **Module / Version:** `github.com/rclone/rclone v1.73.3`
+  - **Corresponding Source:** <https://github.com/rclone/rclone/releases/tag/v1.73.3>
+- **`anacrolix/torrent` (Mozilla Public License 2.0) & `anacrolix/dht/v2` / `go-utp`:**
+  - **Module / Version:** `github.com/anacrolix/torrent v1.63.0`
+  - **Corresponding Source:** <https://github.com/anacrolix/torrent/releases/tag/v1.63.0>
+- **Build Wrapper in This Repository:** [`goengine/main.go`](goengine/main.go), [`goengine/torrent_engine.go`](goengine/torrent_engine.go), and [`goengine/go.mod`](goengine/go.mod) (`module rstream/goengine`, `go 1.26.0`).
 
 ### `mpv` / `libmpv` (GPLv2+ / LGPLv2.1+) and FFmpeg (GPLv2+ / GPLv3+)
 When distributed together with RStream in binary releases, `libmpv` and FFmpeg are combined with RStream's `AGPL-3.0-or-later` codebase in accordance with GPLv3 / AGPLv3 §13.
@@ -61,17 +67,21 @@ When distributed together with RStream in binary releases, `libmpv` and FFmpeg a
 
 ## 3. Key Rust & Go Workspace Dependencies
 
-RStream links and embeds open-source libraries across its Rust Cargo workspace and Go `librclone` module:
+RStream links and embeds open-source libraries across its Rust Cargo workspace, unified Go engine (`goengine/`), and Vanilla JS frontend (`ui/`):
 
 - **Rust Workspace (permissive MIT / Apache-2.0 / BSD / MPL-2.0 / Zlib licenses unless noted):**
-  - `dioxus` (`=0.7.10`) — cross-platform UI framework
-  - `librqbit` (`=9.1.0`) — BitTorrent engine
-  - `rusqlite` (`0.32`, bundled SQLite) — embedded database
-  - `reqwest` (`0.12`) & `rustls` (via `rustls-tls`) — HTTP/TLS client stack
-  - `tokio` (`1`) & `tokio-util` (`0.7`) — asynchronous runtime
+  - `tauri` (`2.11.6`), `wry` (`0.55.1`), `tao` (`0.35.3`) — cross-platform WebView application shell & system tray
+  - `rusqlite` (`0.32.1`, bundled SQLite) — embedded database
+  - `reqwest` (`0.12.28`), `rustls`, & `rustls-platform-verifier` (`0.7.1`, Android) — HTTP/TLS client stack
+  - `tokio` (`1.54.1`) & `tokio-util` (`0.7`) — asynchronous runtime
   - `libmpv2` (`7.0.1`) / `libmpv2-sys` (`4.0.1`) — Rust bindings to `libmpv`
-  - `flate2` (`1`), `sha2` (`0.10`), `serde` (`1`), `serde_json` (`1`), `url` (`2`), `anyhow` (`1`), `regex` (`1`)
+  - `gtk` (`0.18`, Linux), `windows` (`0.61`, Windows), `jni` (`0.21` / `0.22`, Android) — platform surface & OS bridges
+  - `image` (`0.25`), `flate2` (`1`), `sha2` (`0.10`), `serde` (`1`), `serde_json` (`1`), `url` (`2`), `anyhow` (`1`), `regex` (`1`)
   - See [`Cargo.lock`](Cargo.lock) and the workspace `Cargo.toml` manifests for the complete list of direct and transitive Rust crates and their exact versions.
-- **Go `librclone` Module:**
-  - `github.com/rclone/rclone v1.73.3` and its Go dependency graph (AWS SDK, Google Cloud/API, Azure SDK, OpenTelemetry, `golang.org/x/*`, etc.).
-  - See [`tools/librclone/go.mod`](tools/librclone/go.mod) for the complete list of direct and indirect Go modules and exact pinned versions.
+- **Unified Go Engine (`goengine/`):**
+  - `github.com/rclone/rclone v1.73.3` (MIT) and its provider SDK dependency graph (AWS SDK, Google Cloud/API, Azure SDK, OpenTelemetry, `golang.org/x/*`, etc.).
+  - `github.com/anacrolix/torrent v1.63.0` (MPL-2.0), `github.com/anacrolix/dht/v2`, and `github.com/anacrolix/go-utp` / `go-libutp`.
+  - See [`goengine/go.mod`](goengine/go.mod) for the complete list of direct and indirect Go modules and exact pinned versions.
+- **UI Assets (`ui/`):**
+  - **Archivo** variable font ([`ui/fonts/archivo.ttf`](ui/fonts/archivo.ttf)) — SIL Open Font License 1.1 (OFL-1.1).
+  - **Rating logos** ([`ui/ratings/`](ui/ratings/NOTICE.md)) — public-domain Wikimedia Commons SVGs; trademarks remain property of their respective owners.
