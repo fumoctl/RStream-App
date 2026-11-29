@@ -1794,6 +1794,7 @@ pub fn player_action(action: String, payload: Value) -> Result<Value, String> {
         "run_mpv_command" => {
             let cmd = payload["command"].as_str().unwrap_or("");
             live.run_mpv_command(cmd).map_err(|e| format!("{e:#}"))?;
+            return Ok(json!({ "ok": true, "active_shaders": live.state().active_shaders }));
         }
         "toggle_shader" => {
             let path = payload["path"].as_str().unwrap_or("");

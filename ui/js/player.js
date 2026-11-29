@@ -959,21 +959,11 @@ export function mountPlayer(host, shell) {
   if (shell.isAndroid) {
     surfaceEl.addEventListener(
       "touchstart",
-      async (ev) => {
+      (ev) => {
         const t = ev.touches[0];
         if (!t) return;
-        let b = 0.5;
-        let v = 1.0;
-        try {
-          const [br, vr] = await Promise.all([
-            invoke("player_action", { action: "android_get_brightness", payload: {} }),
-            invoke("player_action", { action: "android_get_volume", payload: {} }),
-          ]);
-          if (typeof br?.value === "number") b = br.value;
-          if (typeof vr?.value === "number") v = vr.value;
-        } catch (_) {}
         const seq = (touchState?.seq || 0) + 1;
-        touchState = { x: t.clientX, y: t.clientY, b, v, seq };
+        touchState = { x: t.clientX, y: t.clientY, b: 0.5, v: 1.0, seq };
         touchDragLeft = null;
         if (longPressTimer) clearTimeout(longPressTimer);
         longPressTimer = setTimeout(() => {
@@ -984,6 +974,16 @@ export function mountPlayer(host, shell) {
             say("2× speed");
           }
         }, 450);
+        Promise.all([
+          invoke("player_action", { action: "android_get_brightness", payload: {} }),
+          invoke("player_action", { action: "android_get_volume", payload: {} }),
+        ])
+          .then(([br, vr]) => {
+            if (touchState?.seq !== seq) return;
+            if (typeof br?.value === "number") touchState.b = br.value;
+            if (typeof vr?.value === "number") touchState.v = vr.value;
+          })
+          .catch(() => {});
       },
       { passive: true }
     );
@@ -1296,7 +1296,10 @@ export function mountPlayer(host, shell) {
         }
       } else {
         try {
-          await invoke("player_action", { action: "run_mpv_command", payload: { command: cmd } });
+          const res = await invoke("player_action", { action: "run_mpv_command", payload: { command: cmd } });
+          if (Array.isArray(res?.active_shaders)) {
+            payload.state.active_shaders = res.active_shaders;
+          }
           say(lbl);
         } catch (e) {
           say(String(e));

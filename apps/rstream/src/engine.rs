@@ -272,12 +272,12 @@ impl Live {
             true
         });
         // Tear down both vd_lavc (AMediaCodec holds NATIVE_WINDOW_API_MEDIA) and the active VO
-        // (gpu-next holds NATIVE_WINDOW_API_EGL) before reconnecting Android's single-producer Surface.
+        // (vo=gpu holds NATIVE_WINDOW_API_EGL) before reconnecting Android's single-producer Surface.
         let vid = if loaded { self.mpv.get_property::<i64>("vid").ok().filter(|&v| v > 0) } else { None };
         if vid.is_some() { let _ = self.mpv.set_property("vid", "no"); }
         let _ = self.mpv.set_property("vo", "null");
         let _ = self.mpv.set_property("hwdec", if direct { "mediacodec" } else { "no" });
-        let _ = self.mpv.set_property("vo", if direct { "mediacodec_embed" } else { "gpu-next" });
+        let _ = self.mpv.set_property("vo", if direct { "mediacodec_embed" } else { "gpu" });
         if let Some(v) = vid { let _ = self.mpv.set_property("vid", v); }
     }
     /// Android: viewer explicitly picked Direct or Rendered by mpv in the Picture menu; persist it.
@@ -322,25 +322,23 @@ impl Live {
         Ok(())
     }
 
-    /// Toggle a GLSL shader file on/off; forces `direct = false` (`vo=gpu-next`) on Android when shaders become active.
+    /// Toggle a GLSL shader file on/off; forces `direct = false` (`vo=gpu`) on Android when shaders become active.
     pub fn toggle_shader(&self, path: &std::path::Path) -> anyhow::Result<bool> {
         let target = path.to_string_lossy().into_owned();
-        let mut shaders = self.state().active_shaders;
-        let enabled = if let Some(pos) = shaders.iter().position(|p| p == &target) {
-            shaders.remove(pos);
-            false
-        } else {
-            shaders.push(target);
-            true
-        };
-        if !shaders.is_empty() {
+        let active = split_shader_list(&self.mpv.get_property::<String>("glsl-shaders").unwrap_or_default());
+        let was_on = active.iter().any(|p| p == &target);
+        if !was_on {
             self.set_direct(false);
+            self.mpv
+                .command("change-list", &["glsl-shaders", "append", target.as_str()])
+                .map_err(|e| anyhow::anyhow!("glsl-shaders: {e}"))?;
+        } else {
+            self.mpv
+                .command("change-list", &["glsl-shaders", "remove", target.as_str()])
+                .map_err(|e| anyhow::anyhow!("glsl-shaders: {e}"))?;
         }
-        let sep = if cfg!(windows) { ";" } else { ":" };
-        let joined = shaders.join(sep);
-        self.mpv.set_property("glsl-shaders", joined.as_str()).map_err(|e| anyhow::anyhow!("glsl-shaders: {e}"))?;
-        self.update(|s| { s.active_shaders = shaders; true });
-        Ok(enabled)
+        self.sync_shaders_from_mpv();
+        Ok(self.state().active_shaders.iter().any(|p| p == &target))
     }
 
     fn sync_shaders_from_mpv(&self) {
@@ -481,7 +479,7 @@ fn create(req: &PlayRequest, direct: bool, cfg: &backend::Settings, parsed: &rst
         #[cfg(target_os = "android")]
         {
             let _ = user_hwdec;
-            o.set_property("vo", if direct { "mediacodec_embed" } else { "gpu-next" })?;
+            o.set_property("vo", if direct { "mediacodec_embed" } else { "gpu" })?;
             o.set_property("gpu-context", "android")?;
             o.set_property("opengl-es", "yes")?;
             o.set_property("hwdec", if direct { "mediacodec" } else { "no" })?;
@@ -535,7 +533,7 @@ fn add_headers(mpv: &Mpv, headers: &[(String, String)]) -> anyhow::Result<()> {
     Ok(())
 }
 
-const OBSERVED: [(&str, Format); 21] = [
+const OBSERVED: [(&str, Format); 22] = [
     ("chapter-list", Format::String),
     ("frame-drop-count", Format::Int64),
     ("time-pos", Format::Double), ("duration", Format::Double), ("demuxer-cache-time", Format::Double),
@@ -544,6 +542,7 @@ const OBSERVED: [(&str, Format); 21] = [
     ("sub-delay", Format::Double), ("audio-delay", Format::Double),
     ("hwdec-current", Format::String), ("video-format", Format::String), ("track-list", Format::String),
     ("aid", Format::String), ("sid", Format::String), ("core-idle", Format::Flag),
+    ("glsl-shaders", Format::String),
 ];
 
 fn run(live: Arc<Live>, events: UnboundedSender<PlayerEvent>, stop: PlayerHandle) {
@@ -733,6 +732,7 @@ fn run(live: Arc<Live>, events: UnboundedSender<PlayerEvent>, stop: PlayerHandle
                 ("hwdec-current", PropertyData::None) => live.update(|s| { let c = !s.hwdec.is_empty(); s.hwdec.clear(); c }),
                 ("track-list", PropertyData::Str(j)) => refresh_tracks_from_json(&live, j),
                 ("track-list" | "aid" | "sid", _) => refresh_tracks(&live),
+                ("glsl-shaders", _) => live.sync_shaders_from_mpv(),
                 _ => {}
             },
             Ok(Event::EndFile(reason)) if reason == mpv_end_file_reason::Error && !quitting => {
@@ -1173,6 +1173,15 @@ mod tests {
         assert_eq!(active, vec![
             "/tmp/rstream-mpv-shader-test/shaders/a.glsl".to_string(),
             "/tmp/rstream-mpv-shader-test/shaders/b.glsl".to_string(),
+        ]);
+        let (state, _) = watch::channel(State { active_shaders: active, ..Default::default() });
+        let live = Live { mpv, request: PlayRequest::default(), screen: None, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual: std::sync::atomic::AtomicBool::new(false) };
+        assert!(!live.toggle_shader(std::path::Path::new("/tmp/rstream-mpv-shader-test/shaders/a.glsl")).unwrap());
+        assert_eq!(live.state().active_shaders, vec!["/tmp/rstream-mpv-shader-test/shaders/b.glsl".to_string()]);
+        assert!(live.toggle_shader(std::path::Path::new("/tmp/rstream-mpv-shader-test/shaders/c.glsl")).unwrap());
+        assert_eq!(live.state().active_shaders, vec![
+            "/tmp/rstream-mpv-shader-test/shaders/b.glsl".to_string(),
+            "/tmp/rstream-mpv-shader-test/shaders/c.glsl".to_string(),
         ]);
     }
 

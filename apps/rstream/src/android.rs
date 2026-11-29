@@ -518,7 +518,7 @@ fn give_surface(live: &crate::engine::Live, wid: i64, w: i32, h: i32) {
     if w > 0 && h > 0 { let _ = mpv.set_property("android-surface-size", format!("{w}x{h}").as_str()); }
     let _ = mpv.set_property("force-window", "yes");
     let _ = mpv.set_property("hwdec", if direct { "mediacodec" } else { "no" });
-    let _ = mpv.set_property("vo", if direct { "mediacodec_embed" } else { "gpu-next" });
+    let _ = mpv.set_property("vo", if direct { "mediacodec_embed" } else { "gpu" });
     live.mark_ready();
 }
 

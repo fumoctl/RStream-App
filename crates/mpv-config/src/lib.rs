@@ -118,14 +118,16 @@ impl MpvConfigDir {
 
         seed_if_missing(&dir.join("mpv.conf"), defaults::DEFAULT_MPV_CONF)?;
         seed_if_missing(&dir.join("input.conf"), defaults::DEFAULT_INPUT_CONF)?;
-        seed_if_missing(
-            &shaders_dir.join("cas-sharpen.glsl"),
-            defaults::SHADER_CAS_SHARPEN,
-        )?;
-        seed_if_missing(
-            &shaders_dir.join("cinema-warm.glsl"),
-            defaults::SHADER_CINEMA_WARM,
-        )?;
+        let cas_path = shaders_dir.join("cas-sharpen.glsl");
+        seed_if_missing(&cas_path, defaults::SHADER_CAS_SHARPEN)?;
+        if fs::read_to_string(&cas_path).ok().as_deref() == Some(defaults::LEGACY_SHADER_CAS_SHARPEN) {
+            let _ = write_atomic(&cas_path, defaults::SHADER_CAS_SHARPEN);
+        }
+        let warm_path = shaders_dir.join("cinema-warm.glsl");
+        seed_if_missing(&warm_path, defaults::SHADER_CINEMA_WARM)?;
+        if fs::read_to_string(&warm_path).ok().as_deref() == Some(defaults::LEGACY_SHADER_CINEMA_WARM) {
+            let _ = write_atomic(&warm_path, defaults::SHADER_CINEMA_WARM);
+        }
 
         Ok(Self { dir })
     }

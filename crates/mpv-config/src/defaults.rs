@@ -51,6 +51,31 @@ pub const SHADER_CAS_SHARPEN: &str = r#"//!HOOK MAIN
 //!DESC Contrast Adaptive Sharpening
 
 vec4 hook() {
+    float sharpness = 0.9;
+    vec4 center = HOOKED_tex(HOOKED_pos);
+    vec3 a = HOOKED_tex(HOOKED_pos + vec2( 0.0, -1.0) * HOOKED_pt).rgb;
+    vec3 b = HOOKED_tex(HOOKED_pos + vec2(-1.0,  0.0) * HOOKED_pt).rgb;
+    vec3 c = center.rgb;
+    vec3 d = HOOKED_tex(HOOKED_pos + vec2( 1.0,  0.0) * HOOKED_pt).rgb;
+    vec3 e = HOOKED_tex(HOOKED_pos + vec2( 0.0,  1.0) * HOOKED_pt).rgb;
+
+    vec3 mn = min(min(a, b), min(min(d, e), c));
+    vec3 mx = max(max(a, b), max(max(d, e), c));
+
+    vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-5)), 0.0, 1.0);
+    amp = sqrt(amp);
+    vec3 w = amp * mix(-0.125, -0.25, sharpness);
+
+    vec3 out_rgb = (c + (a + b + d + e) * w) / (1.0 + 4.0 * w);
+    return vec4(clamp(out_rgb, 0.0, 1.0), center.a);
+}
+"#;
+
+pub const LEGACY_SHADER_CAS_SHARPEN: &str = r#"//!HOOK MAIN
+//!BIND HOOKED
+//!DESC Contrast Adaptive Sharpening
+
+vec4 hook() {
     float sharpness = 0.5;
     vec4 center = HOOKED_tex(HOOKED_pos);
     vec3 a = HOOKED_tex(HOOKED_pos + vec2( 0.0, -1.0) * HOOKED_pt).rgb;
@@ -72,6 +97,22 @@ vec4 hook() {
 "#;
 
 pub const SHADER_CINEMA_WARM: &str = r#"//!HOOK MAIN
+//!BIND HOOKED
+//!DESC Subtle Cinema Warmth
+
+vec4 hook() {
+    vec4 center = HOOKED_tex(HOOKED_pos);
+    vec3 col = clamp(center.rgb, 0.0, 1.0);
+
+    vec3 warm = col * vec3(1.10, 1.02, 0.88);
+    vec3 soft_s = warm * warm * (3.0 - 2.0 * warm);
+    vec3 out_rgb = mix(warm, soft_s, 0.22);
+
+    return vec4(clamp(out_rgb, 0.0, 1.0), center.a);
+}
+"#;
+
+pub const LEGACY_SHADER_CINEMA_WARM: &str = r#"//!HOOK MAIN
 //!BIND HOOKED
 //!DESC Subtle Cinema Warmth
 

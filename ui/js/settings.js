@@ -759,7 +759,7 @@ export function mountSettings(container, shell) {
           </div>
           <label class="pill glass small" style="cursor:pointer;">
             ${icons.upload}<span>Add .glsl / .hook</span>
-            <input type="file" id="shader-file-input" accept=".glsl,.hook" multiple style="display:none;" />
+            <input type="file" id="shader-file-input" ${shell.isAndroid ? "" : 'accept=".glsl,.hook"'} multiple style="display:none;" />
           </label>
         </div>
         ${
