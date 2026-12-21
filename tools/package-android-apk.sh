@@ -5,9 +5,6 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 version="${RSTREAM_VERSION:-$(git -C "$root" describe --tags --exact-match 2>/dev/null || echo "v0.1.0")}"
 semver="${version#v}"
 dist_dir="$root/dist"
-work_dir="$(mktemp -d)"
-chmod 0700 "$work_dir"
-trap 'rm -rf "$work_dir"' EXIT
 
 mkdir -p "$dist_dir"
 
@@ -84,46 +81,5 @@ grep -q "assets/cacert.pem" <<<"$apk_contents" || { echo "Universal APK missing 
 grep -q "assets/LICENSE" <<<"$apk_contents" || { echo "Universal APK missing assets/LICENSE" >&2; exit 1; }
 grep -q "assets/THIRD_PARTY_LICENSES.md" <<<"$apk_contents" || { echo "Universal APK missing assets/THIRD_PARTY_LICENSES.md" >&2; exit 1; }
 
-aligned_apk="$work_dir/app-aligned.apk"
-"$zipalign" -P 16 -f 4 "$unsigned_apk" "$aligned_apk"
-
-keystore="$work_dir/release.jks"
-if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
-  printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$keystore"
-  chmod 0600 "$keystore"
-  ks_pass="${ANDROID_KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD is required when ANDROID_KEYSTORE_BASE64 is set}"
-  key_alias="${ANDROID_KEY_ALIAS:?ANDROID_KEY_ALIAS is required when ANDROID_KEYSTORE_BASE64 is set}"
-  key_pass="${ANDROID_KEY_PASSWORD:-$ks_pass}"
-elif [ -n "${ANDROID_KEYSTORE_PATH:-}" ]; then
-  cp "$ANDROID_KEYSTORE_PATH" "$keystore"
-  chmod 0600 "$keystore"
-  ks_pass="${ANDROID_KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD is required}"
-  key_alias="${ANDROID_KEY_ALIAS:?ANDROID_KEY_ALIAS is required}"
-  key_pass="${ANDROID_KEY_PASSWORD:-$ks_pass}"
-else
-  ks_pass="rstream-release-ephemeral"
-  key_alias="rstream"
-  key_pass="$ks_pass"
-  keytool -genkeypair -noprompt \
-    -keystore "$keystore" \
-    -storepass "$ks_pass" \
-    -keypass "$key_pass" \
-    -alias "$key_alias" \
-    -keyalg RSA -keysize 2048 -validity 10000 \
-    -dname "CN=RStream,O=RStream,C=US" >/dev/null 2>&1
-  chmod 0600 "$keystore"
-fi
-
 out_apk="${RSTREAM_OUT_APK:-$dist_dir/RStream-${version}-universal.apk}"
-mkdir -p "$(dirname "$out_apk")"
-"$apksigner" sign \
-  --ks "$keystore" \
-  --ks-key-alias "$key_alias" \
-  --ks-pass "pass:${ks_pass}" \
-  --key-pass "pass:${key_pass}" \
-  --out "$out_apk" \
-  "$aligned_apk"
-
-"$apksigner" verify --verbose "$out_apk" >/dev/null
-"$zipalign" -c -P 16 4 "$out_apk"
-echo "Built signed 16KB-aligned Universal Android APK: $out_apk"
+ZIPALIGN="$zipalign" APKSIGNER="$apksigner" "$root/tools/sign-android-apk.sh" "$unsigned_apk" "$out_apk"
