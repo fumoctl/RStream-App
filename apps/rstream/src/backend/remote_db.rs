@@ -1547,6 +1547,7 @@ pub(crate) fn queue_track_pref_sync(media_key: &str, pref: &TrackPref) {
             "pref": {
                 "audio": pref.audio_lang,
                 "sub": pref.sub_lang,
+                "sub2": pref.secondary_sub_lang,
                 "sub_off": pref.sub_off,
             },
             "updated_at": now.max(prev_at + 1),
@@ -1816,6 +1817,7 @@ fn capture_local_core_changes(
                     "pref": {
                         "audio": pref.audio_lang,
                         "sub": pref.sub_lang,
+                        "sub2": pref.secondary_sub_lang,
                         "sub_off": pref.sub_off,
                     },
                     "updated_at": now_secs(),
@@ -2063,6 +2065,7 @@ fn stage_profile_blob_in_tx(
                 let pref = TrackPref {
                     audio_lang: p["audio"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
                     sub_lang: p["sub"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+                    secondary_sub_lang: p["sub2"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
                     sub_off: p["sub_off"].as_bool().unwrap_or(false),
                 };
                 track_prefs_apply.insert(item_key, pref);

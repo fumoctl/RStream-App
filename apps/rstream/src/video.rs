@@ -308,6 +308,10 @@ mod imp {
                                 | "PropagateDamagingInformation"
                                 | "UseDamagingInformationForCompositing"
                                 | "UnifyDamagedRegions"
+                                | "AsyncOverflowScrolling"
+                                | "AsyncFrameScrolling"
+                                | "ThreadedScrolling"
+                                | "AlwaysUseTouchEventRegions"
                         ) {
                             set_enabled(settings, feat, 0);
                         }

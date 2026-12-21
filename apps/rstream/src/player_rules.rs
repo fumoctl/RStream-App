@@ -104,6 +104,18 @@ pub fn fallback_with_pref(tracks: &[engine::Track], global_key: Option<&str>, pr
     }
 }
 
+/// Optional remembered second subtitle track for dual-subtitle viewing.
+pub fn secondary_fallback(tracks: &[engine::Track], primary_id: Option<i64>, pref: Option<&backend::TrackPref>) -> Option<Fallback> {
+    let p = pref?;
+    if p.sub_off { return None; }
+    let sl2 = p.secondary_sub_lang.as_deref().filter(|s| !s.is_empty())?;
+    let full = |t: &&engine::Track| !t.audio && !t.forced && Some(t.id) != primary_id && lang_matches(&t.lang, sl2);
+    match tracks.iter().filter(full).find(|t| !t.image).or_else(|| tracks.iter().find(full)) {
+        Some(t) => Some(Fallback::Embedded(t.id)),
+        None => Some(Fallback::Download),
+    }
+}
+
 fn lang_matches(track_lang: &str, wanted: &str) -> bool {
     if track_lang.is_empty() || wanted.is_empty() { return false; }
     if track_lang.eq_ignore_ascii_case(wanted) { return true; }
@@ -138,6 +150,12 @@ pub fn details(live: &engine::Live, s: &State, facts: &crate::player::Facts, hw:
     if s.loaded { rows.push(("Dropped frames", s.dropped.to_string())); }
     if !facts.size.is_empty() { rows.push(("File size", facts.size.clone())); }
     if let Some(a) = s.tracks.iter().find(|t| t.audio && t.selected) { rows.push(("Audio", a.label.clone())); }
+    let mut active_subs: Vec<&engine::Track> = s.tracks.iter().filter(|t| !t.audio && t.selected).collect();
+    active_subs.sort_by_key(|t| t.secondary);
+    if !active_subs.is_empty() {
+        let joined = active_subs.iter().map(|t| t.label.as_str()).collect::<Vec<_>>().join(" + ");
+        rows.push(("Subtitles", joined));
+    }
     rows
 }
 
@@ -189,11 +207,16 @@ mod tests {
 
     #[test]
     fn per_series_track_memory_overrides_global_language() {
-        let tracks = vec![track(1, true, "eng"), track(2, true, "jpn"), track(3, false, "eng"), track(4, false, "ita")];
-        let pref = crate::backend::TrackPref { audio_lang: Some("jpn".into()), sub_lang: Some("eng".into()), sub_off: false };
+        let tracks = vec![track(1, true, "eng"), track(2, true, "jpn"), track(3, false, "eng"), track(4, false, "ita"), track(5, false, "jpn")];
+        let pref = crate::backend::TrackPref { audio_lang: Some("jpn".into()), sub_lang: Some("eng".into()), secondary_sub_lang: Some("jpn".into()), sub_off: false };
         assert_eq!(super::fallback_with_pref(&tracks, Some("italian"), Some(&pref)), (Some(2), Fallback::Embedded(3)));
-        let off = crate::backend::TrackPref { audio_lang: Some("eng".into()), sub_lang: None, sub_off: true };
+        assert_eq!(super::secondary_fallback(&tracks, Some(3), Some(&pref)), Some(Fallback::Embedded(5)));
+        // Missing secondary language falls back to online download without reusing primary track.
+        let dl_pref = crate::backend::TrackPref { audio_lang: Some("jpn".into()), sub_lang: Some("eng".into()), secondary_sub_lang: Some("spa".into()), sub_off: false };
+        assert_eq!(super::secondary_fallback(&tracks, Some(3), Some(&dl_pref)), Some(Fallback::Download));
+        let off = crate::backend::TrackPref { audio_lang: Some("eng".into()), sub_lang: None, secondary_sub_lang: Some("jpn".into()), sub_off: true };
         assert_eq!(super::fallback_with_pref(&tracks, Some("italian"), Some(&off)), (Some(1), Fallback::Off(Some(1))));
+        assert_eq!(super::secondary_fallback(&tracks, None, Some(&off)), None);
     }
 
     #[test]
