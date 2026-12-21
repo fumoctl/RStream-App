@@ -101,6 +101,21 @@ jobs:
           fi
           ls -lh "$out"
 
+      - name: Sign Android APK
+        if: matrix.attr == 'android-apk'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          RSTREAM_REQUIRE_RELEASE_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
+        run: |
+          out="dist/RStream-${VERSION}-${{ matrix.out_suffix }}"
+          rm -f "$out"
+          nix run -L .#sign-android-apk -- "result/RStream-universal-unsigned.apk" "$out"
+          ls -lh "$out"
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}

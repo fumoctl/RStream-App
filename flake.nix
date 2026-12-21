@@ -12,7 +12,9 @@
   outputs = { self, nixpkgs, fenix }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
-      version = "0.3.0";
+      version = "0.3.1";
+      versionParts = builtins.map builtins.fromJSON (nixpkgs.lib.splitString "." (nixpkgs.lib.head (nixpkgs.lib.splitString "-" version)));
+      androidVersionCode = (builtins.elemAt versionParts 0) * 1000000 + (builtins.elemAt versionParts 1) * 1000 + (builtins.elemAt versionParts 2);
 
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system:
         let
@@ -46,6 +48,16 @@
           buildSdkRoot = "${androidBuild.androidsdk}/libexec/android-sdk";
           buildNdkHome = "${buildSdkRoot}/ndk/28.2.13676358";
           buildNdkBin = "${buildNdkHome}/toolchains/llvm/prebuilt/linux-x86_64/bin";
+
+          # Minimal build-tools-only SDK for post-build APK signing in CI/local without pulling the NDK.
+          androidSign = pkgs.androidenv.composeAndroidPackages {
+            platformVersions = [ ];
+            buildToolsVersions = [ "36.0.0" ];
+            includeEmulator = false;
+            includeSystemImages = false;
+            includeNDK = false;
+          };
+          signBuildToolsDir = "${androidSign.androidsdk}/libexec/android-sdk/build-tools/36.0.0";
 
           # Full SDK with emulator + system images for local `nix run .#android-emulator` and `nix develop`.
           android = pkgs.androidenv.composeAndroidPackages {
@@ -612,7 +624,7 @@
               kotlin_out="$gradle_dir/app/src/main/java/dev/rstream/app"
               mkdir -p "$kotlin_out" "$gradle_dir/app/src/main/assets"
               cp LICENSE THIRD_PARTY_LICENSES.md apps/rstream/tauri.conf.json "$gradle_dir/app/src/main/assets/"
-              printf 'tauri.android.versionCode=101\ntauri.android.versionName=${version}\n' > "$gradle_dir/app/tauri.properties"
+              printf 'tauri.android.versionCode=${toString androidVersionCode}\ntauri.android.versionName=${version}\n' > "$gradle_dir/app/tauri.properties"
 
               export WRY_ANDROID_PACKAGE="dev.rstream.app"
               export WRY_ANDROID_LIBRARY="rstream_lib"
@@ -683,11 +695,24 @@
             installPhase = ''
               runHook preInstall
               mkdir -p "$out"
+              cp "$TMPDIR/aligned.apk" "$out/RStream-v${version}-universal-unsigned.apk"
+              ln -s "RStream-v${version}-universal-unsigned.apk" "$out/RStream-universal-unsigned.apk"
               cp "$TMPDIR/RStream-v${version}-universal.apk" "$out/RStream-v${version}-universal.apk"
               ln -s "RStream-v${version}-universal.apk" "$out/RStream-universal.apk"
               runHook postInstall
             '';
           });
+
+          sign-android-apk = pkgs.writeShellApplication {
+            name = "sign-android-apk";
+            runtimeInputs = [ pkgs.jdk21 pkgs.coreutils pkgs.findutils ];
+            text = ''
+              export JAVA_HOME="${pkgs.jdk21}"
+              export ZIPALIGN="${signBuildToolsDir}/zipalign"
+              export APKSIGNER="${signBuildToolsDir}/apksigner"
+              exec bash ${./tools/sign-android-apk.sh} "$@"
+            '';
+          };
 
           emuLibPath = lib.makeLibraryPath [ pkgs.vulkan-loader pkgs.libGL ];
           android-emulator = pkgs.writeShellApplication {
@@ -727,6 +752,7 @@
             appimage
             windows-portable
             android-apk
+            sign-android-apk
             android-emulator
             sdk
             goengine-linux
@@ -765,6 +791,10 @@
         android-emulator = {
           type = "app";
           program = "${self.packages.${system}.android-emulator}/bin/android-emulator";
+        };
+        sign-android-apk = {
+          type = "app";
+          program = "${self.packages.${system}.sign-android-apk}/bin/sign-android-apk";
         };
       });
 
