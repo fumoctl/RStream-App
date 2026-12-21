@@ -413,7 +413,7 @@ pub fn parse_watch_history_import(raw: &str) -> Vec<ImportedTitle> {
         }
     }
 
-    // Fallback: IMDb CSV export or plain text containing `tt1234567` IDs.
+    // Fallback: IMDb CSV export or plain text containing `tt0000001` IDs.
     static_re!(imdb_re, r"\b(tt\d{7,9})\b");
     for line in raw.lines() {
         let Some(caps) = imdb_re().captures(line) else { continue };
@@ -634,7 +634,7 @@ mod tests {
         let path = dir.join("track-prefs.json");
         let mut map = HashMap::new();
         map.insert(
-            format!("series|tt0903747|{CANONICAL_ADDON}"),
+            format!("series|tt0000001|{CANONICAL_ADDON}"),
             TrackPref { audio_lang: Some("jpn".into()), sub_lang: Some("eng".into()), secondary_sub_lang: None, sub_off: false },
         );
         std::fs::write(&path, write_track_prefs_json(&map)).unwrap();
@@ -642,14 +642,14 @@ mod tests {
         // Legacy custom addon_url keys canonicalize on read without leaking addon URLs.
         std::fs::write(
             &path,
-            r#"{"series|tt0903747|https://secret.addon/tok/manifest.json":{"audio":"jpn","sub":"eng","sub_off":false}}"#,
+            r#"{"series|tt0000001|https://secret.addon/tok/manifest.json":{"audio":"jpn","sub":"eng","sub_off":false}}"#,
         )
         .unwrap();
         assert_eq!(read_track_prefs_from(&path), map);
         // Dual-subtitle preference roundtrips cleanly too.
         let mut dual = HashMap::new();
         dual.insert(
-            format!("series|tt0903747|{CANONICAL_ADDON}"),
+            format!("series|tt0000001|{CANONICAL_ADDON}"),
             TrackPref { audio_lang: Some("jpn".into()), sub_lang: Some("jpn".into()), secondary_sub_lang: Some("eng".into()), sub_off: false },
         );
         std::fs::write(&path, write_track_prefs_json(&dual)).unwrap();
@@ -668,23 +668,23 @@ mod tests {
     #[test]
     fn parses_trakt_veylo_and_imdb_history_imports() {
         let trakt = r#"[
-            {"plays":1,"movie":{"title":"Dune","year":2021,"ids":{"imdb":"tt1160419"}}},
-            {"plays":2,"show":{"title":"Severance","year":2022,"ids":{"imdb":"tt11280740"}}}
+            {"plays":1,"movie":{"title":"Sample Film A","year":2021,"ids":{"imdb":"tt0000001"}}},
+            {"plays":2,"show":{"title":"Sample Series A","year":2022,"ids":{"imdb":"tt0000002"}}}
         ]"#;
         let t = parse_watch_history_import(trakt);
         assert_eq!(t.len(), 2);
-        assert_eq!((t[0].id.as_str(), t[0].kind.as_str(), t[0].name.as_str(), t[0].watched), ("tt1160419", "movie", "Dune", true));
-        assert_eq!((t[1].id.as_str(), t[1].kind.as_str(), t[1].name.as_str()), ("tt11280740", "series", "Severance"));
+        assert_eq!((t[0].id.as_str(), t[0].kind.as_str(), t[0].name.as_str(), t[0].watched), ("tt0000001", "movie", "Sample Film A", true));
+        assert_eq!((t[1].id.as_str(), t[1].kind.as_str(), t[1].name.as_str()), ("tt0000002", "series", "Sample Series A"));
 
-        let veylo = r#"{"veylo_export":1,"items":[{"id":"tt0133093","type":"movie","name":"The Matrix","year":"1999","watched":true,"saved":true,"liked":1}]}"#;
+        let veylo = r#"{"veylo_export":1,"items":[{"id":"tt0000003","type":"movie","name":"Sample Film B","year":"1999","watched":true,"saved":true,"liked":1}]}"#;
         let v = parse_watch_history_import(veylo);
         assert_eq!(v.len(), 1);
-        assert_eq!((v[0].id.as_str(), v[0].saved, v[0].liked), ("tt0133093", true, 1));
+        assert_eq!((v[0].id.as_str(), v[0].saved, v[0].liked), ("tt0000003", true, 1));
 
-        let csv = "Const,Your Rating,Date Rated,Title Type,URL,Title\ntt0468569,10,2024-01-01,Movie,https://imdb.com,The Dark Knight\ntt0903747,10,2024-01-02,TV Series,https://imdb.com,Breaking Bad\n";
+        let csv = "Const,Your Rating,Date Rated,Title Type,URL,Title\ntt0000004,10,2024-01-01,Movie,https://imdb.com,Sample Film C\ntt0000005,10,2024-01-02,TV Series,https://imdb.com,Sample Series B\n";
         let c = parse_watch_history_import(csv);
         assert_eq!(c.len(), 2);
-        assert_eq!((c[0].id.as_str(), c[0].kind.as_str(), c[0].name.as_str()), ("tt0468569", "movie", "The Dark Knight"));
-        assert_eq!((c[1].id.as_str(), c[1].kind.as_str(), c[1].name.as_str()), ("tt0903747", "series", "Breaking Bad"));
+        assert_eq!((c[0].id.as_str(), c[0].kind.as_str(), c[0].name.as_str()), ("tt0000004", "movie", "Sample Film C"));
+        assert_eq!((c[1].id.as_str(), c[1].kind.as_str(), c[1].name.as_str()), ("tt0000005", "series", "Sample Series B"));
     }
 }

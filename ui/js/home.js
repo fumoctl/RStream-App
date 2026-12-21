@@ -1,7 +1,7 @@
 // Home screen: Continue watching, New for your shows, dynamic Stremio catalog shelves,
 // zero-bundled-addon onboarding prompt, and legal CC-BY Sintel test player card.
 
-import { invoke, esc, mediaBackdrop, posterCardHtml } from "./api.js";
+import { invoke, esc, mediaBackdrop, posterCardHtml, isFilmKind } from "./api.js";
 import { icons, iconBtn } from "./icons.js";
 
 let homeCache = null;
@@ -61,7 +61,7 @@ export function mountHome(container, shell) {
     const trackedIds = new Set(
       state.continueWatching
         .map((x) => x.media)
-        .filter((m) => m && m.kind === "series")
+        .filter((m) => m && !isFilmKind(m.kind))
         .map((m) => m.id)
     );
     const newEpRow = state.rows.find((r) => r.row.id === "new-episodes" && r.status === "ready");

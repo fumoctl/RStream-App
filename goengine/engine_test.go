@@ -325,3 +325,56 @@ func TestLoopbackSwarmRingStreamAndResumableDownload(t *testing.T) {
 		t.Fatal("downloaded file content mismatch!")
 	}
 }
+
+func TestPickTargetPathAnimePacksAndKitsuHints(t *testing.T) {
+	paths := []string{
+		"Series Alpha (Seasons 1-2 + OVAs)/Extras/[GroupA] Series Alpha - NCOP1 [1080p].mkv",
+		"Series Alpha (Seasons 1-2 + OVAs)/Extras/[GroupA] Series Alpha - SP02 [1080p].mkv",
+		"Series Alpha (Seasons 1-2 + OVAs)/Series Alpha/[GroupA] Series Alpha - 01 [1080p].mkv",
+		"Series Alpha (Seasons 1-2 + OVAs)/Series Alpha/[GroupA] Series Alpha - 02 [1080p].mkv",
+		"Series Alpha (Seasons 1-2 + OVAs)/Series Alpha Sequel/[GroupA] Series Alpha Sequel - 01 [1080p].mkv",
+		"Series Alpha (Seasons 1-2 + OVAs)/Series Alpha Sequel/[GroupA] Series Alpha Sequel - 02 [1080p].mkv",
+		"Series Alpha (Seasons 1-2 + OVAs)/Movie/Series Alpha The Motion Picture 2007 1080p.mkv",
+	}
+	// Make the feature and Season 2 files larger so fallback-to-largest would pick the wrong file!
+	lengths := []int64{
+		90_000_000,
+		250_000_000,
+		280_000_000,
+		240_000_000,
+		310_000_000,
+		320_000_000,
+		2_000_000_000,
+	}
+
+	if idx, err := pickTargetPath(paths, lengths, nil, "S01E02"); err != nil || idx != 3 {
+		t.Fatalf("expected S01E02 -> idx 3 (%s), got %d (err=%v)", paths[3], idx, err)
+	}
+	if idx, err := pickTargetPath(paths, lengths, nil, "S02E02"); err != nil || idx != 5 {
+		t.Fatalf("expected S02E02 -> idx 5 (%s), got %d (err=%v)", paths[5], idx, err)
+	}
+	if idx, err := pickTargetPath(paths, lengths, nil, "kitsu:101:2"); err != nil || (idx != 3 && idx != 5) {
+		t.Fatalf("expected kitsu:101:2 to match episode 2 (never S101 fallback to feature idx 6), got %d (err=%v)", idx, err)
+	}
+
+	folderSeasons := []string{
+		"Show [S01-S02]/Season 1/02.mkv",
+		"Show [S01-S02]/Season 2/02.mkv",
+	}
+	folderLens := []int64{200_000_000, 350_000_000}
+	if idx, err := pickTargetPath(folderSeasons, folderLens, nil, "S01E02"); err != nil || idx != 0 {
+		t.Fatalf("expected Season 1/02.mkv -> idx 0, got %d (err=%v)", idx, err)
+	}
+	if idx, err := pickTargetPath(folderSeasons, folderLens, nil, "S02E02"); err != nil || idx != 1 {
+		t.Fatalf("expected Season 2/02.mkv -> idx 1, got %d (err=%v)", idx, err)
+	}
+
+	continuousPack := []string{
+		"[Batch] Series Gamma/[GroupA] Series Gamma - 01 (1080p).mkv",
+		"[Batch] Series Gamma/[GroupA] Series Gamma - 25 (1080p).mkv",
+	}
+	contLens := []int64{1_400_000_000, 1_350_000_000}
+	if idx, err := pickTargetPath(continuousPack, contLens, nil, "S02E01#25"); err != nil || idx != 1 {
+		t.Fatalf("expected S02E01#25 -> idx 1 (- 25), got %d (err=%v)", idx, err)
+	}
+}

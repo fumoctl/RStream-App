@@ -22,11 +22,11 @@ async fn item(core: &Core, kind: &str, id: &str) -> Value {
 async fn a_second_device_takes_the_first_one_s_library_and_progress() {
     let (a_data, b_data) = (Data::new(), Data::new());
     let (a, b) = (a_data.core(), b_data.core());
-    a.execute(json!({"op":"set_library","type":"movie","id":"tt1375666","addon_url":CINEMETA,"saved":true,"meta":{"name":"Inception","poster":"https://img/p.jpg"}})).await.unwrap();
-    a.execute(json!({"op":"progress","type":"series","id":"tt0903747","addon_url":CINEMETA,"video_id":"tt0903747:1:2",
-        "position_ms":600000,"duration_ms":3000000,"meta":{"name":"Breaking Bad"}})).await.unwrap();
+    a.execute(json!({"op":"set_library","type":"movie","id":"tt0000001","addon_url":CINEMETA,"saved":true,"meta":{"name":"Sample Film","poster":"https://img/p.jpg"}})).await.unwrap();
+    a.execute(json!({"op":"progress","type":"series","id":"tt0000002","addon_url":CINEMETA,"video_id":"tt0000002:1:2",
+        "position_ms":600000,"duration_ms":3000000,"meta":{"name":"Sample Series"}})).await.unwrap();
     a.execute(
-        json!({"op":"feedback","type":"movie","id":"tt1375666","addon_url":CINEMETA,"value":1}),
+        json!({"op":"feedback","type":"movie","id":"tt0000001","addon_url":CINEMETA,"value":1}),
     )
     .await
     .unwrap();
@@ -40,19 +40,19 @@ async fn a_second_device_takes_the_first_one_s_library_and_progress() {
     b.execute(json!({"op":"sync_apply","media":sent["media"],"playback":sent["playback"]}))
         .await
         .unwrap();
-    let film = item(&b, "movie", "tt1375666").await;
+    let film = item(&b, "movie", "tt0000001").await;
     assert_eq!(
         (
             film["library"].clone(),
             film["liked"].clone(),
             film["name"].clone()
         ),
-        (json!(true), json!(1), json!("Inception"))
+        (json!(true), json!(1), json!("Sample Film"))
     );
-    let show = item(&b, "series", "tt0903747").await;
+    let show = item(&b, "series", "tt0000002").await;
     assert_eq!(
         (show["position_ms"].clone(), show["video_id"].clone()),
-        (json!(600000), json!("tt0903747:1:2"))
+        (json!(600000), json!("tt0000002:1:2"))
     );
     // Applied with the first device's times: nothing for the second to send back.
     let back = changes(&b, sent["now"].as_i64().unwrap()).await;
@@ -96,10 +96,10 @@ async fn forgotten_title_is_never_resurrected_as_untitled_by_stale_playback_sync
     b.execute(json!({
         "op": "set_library",
         "type": "series",
-        "id": "tt0903747",
+        "id": "tt0000002",
         "addon_url": CINEMETA,
         "saved": true,
-        "meta": {"name": "Breaking Bad"}
+        "meta": {"name": "Sample Series"}
     }))
     .await
     .unwrap();
@@ -111,7 +111,7 @@ async fn forgotten_title_is_never_resurrected_as_untitled_by_stale_playback_sync
         "op": "sync_apply",
         "media": [{
             "type": "series",
-            "id": "tt0903747",
+            "id": "tt0000002",
             "addon_url": CINEMETA,
             "updated": del_ts,
             "deleted": true
@@ -119,9 +119,9 @@ async fn forgotten_title_is_never_resurrected_as_untitled_by_stale_playback_sync
         "playback": [
             {
                 "type": "series",
-                "id": "tt0903747",
+                "id": "tt0000002",
                 "addon_url": CINEMETA,
-                "video_id": "tt0903747:1:1",
+                "video_id": "tt0000002:1:1",
                 "position_ms": 1_200_000,
                 "duration_ms": 3_000_000,
                 "watched_ms": 1_200_000,
@@ -130,9 +130,9 @@ async fn forgotten_title_is_never_resurrected_as_untitled_by_stale_playback_sync
             },
             {
                 "type": "series",
-                "id": "tt0903747",
+                "id": "tt0000002",
                 "addon_url": CINEMETA,
-                "video_id": "tt0903747:1:2",
+                "video_id": "tt0000002:1:2",
                 "position_ms": 2_800_000,
                 "duration_ms": 3_000_000,
                 "watched_ms": 2_600_000,
@@ -144,7 +144,7 @@ async fn forgotten_title_is_never_resurrected_as_untitled_by_stale_playback_sync
     .await
     .unwrap();
 
-    assert_eq!(item(&b, "series", "tt0903747").await, Value::Null);
+    assert_eq!(item(&b, "series", "tt0000002").await, Value::Null);
     assert_eq!(
         b.execute(json!({"op": "library"})).await.unwrap()["items"],
         json!([])
@@ -154,7 +154,7 @@ async fn forgotten_title_is_never_resurrected_as_untitled_by_stale_playback_sync
         json!([])
     );
     assert_eq!(
-        b.execute(json!({"op": "watched_videos", "type": "series", "id": "tt0903747"}))
+        b.execute(json!({"op": "watched_videos", "type": "series", "id": "tt0000002"}))
             .await
             .unwrap()["video_ids"],
         json!([])
@@ -170,23 +170,23 @@ async fn local_mutations_advance_timestamps_monotonically_past_fast_peers() {
         "op": "sync_apply",
         "media": [{
             "type": "series",
-            "id": "tt11280740",
+            "id": "tt0000003",
             "addon_url": CINEMETA,
-            "meta": {"name": "Severance"},
+            "meta": {"name": "Sample Series B"},
             "saved": true,
             "watched": false,
             "position_ms": 1000,
             "duration_ms": 3000000,
             "watched_ms": 1000,
             "liked": 0,
-            "video_id": "tt11280740:1:1",
+            "video_id": "tt0000003:1:1",
             "updated": future_ts
         }],
         "playback": [{
             "type": "series",
-            "id": "tt11280740",
+            "id": "tt0000003",
             "addon_url": CINEMETA,
-            "video_id": "tt11280740:1:1",
+            "video_id": "tt0000003:1:1",
             "position_ms": 1000,
             "duration_ms": 3000000,
             "watched_ms": 1000,
@@ -200,9 +200,9 @@ async fn local_mutations_advance_timestamps_monotonically_past_fast_peers() {
     core.execute(json!({
         "op": "progress",
         "type": "series",
-        "id": "tt11280740",
+        "id": "tt0000003",
         "addon_url": CINEMETA,
-        "video_id": "tt11280740:1:1",
+        "video_id": "tt0000003:1:1",
         "position_ms": 50000,
         "duration_ms": 3000000,
         "watched_add_ms": 49000
@@ -212,7 +212,7 @@ async fn local_mutations_advance_timestamps_monotonically_past_fast_peers() {
     core.execute(json!({
         "op": "feedback",
         "type": "series",
-        "id": "tt11280740",
+        "id": "tt0000003",
         "addon_url": CINEMETA,
         "value": 1
     }))
@@ -231,13 +231,13 @@ async fn three_devices_converge_with_independent_episodes_and_deletions() {
     let (a_data, b_data, c_data) = (Data::new(), Data::new(), Data::new());
     let (a, b, c) = (a_data.core(), b_data.core(), c_data.core());
     // Device A saves a show and watches S1 E1.
-    a.execute(json!({"op":"set_library","type":"series","id":"tt0903747","addon_url":CINEMETA,"saved":true,"meta":{"name":"Breaking Bad"}})).await.unwrap();
-    a.execute(json!({"op":"progress","type":"series","id":"tt0903747","addon_url":CINEMETA,"video_id":"tt0903747:1:1",
-        "position_ms":2700000,"duration_ms":3000000,"watched_add_ms":2600000,"meta":{"name":"Breaking Bad"}})).await.unwrap();
+    a.execute(json!({"op":"set_library","type":"series","id":"tt0000002","addon_url":CINEMETA,"saved":true,"meta":{"name":"Sample Series"}})).await.unwrap();
+    a.execute(json!({"op":"progress","type":"series","id":"tt0000002","addon_url":CINEMETA,"video_id":"tt0000002:1:1",
+        "position_ms":2700000,"duration_ms":3000000,"watched_add_ms":2600000,"meta":{"name":"Sample Series"}})).await.unwrap();
     // Device B saves a film and starts S1 E2 of the same show.
-    b.execute(json!({"op":"set_library","type":"movie","id":"tt1375666","addon_url":CINEMETA,"saved":true,"meta":{"name":"Inception"}})).await.unwrap();
-    b.execute(json!({"op":"progress","type":"series","id":"tt0903747","addon_url":CINEMETA,"video_id":"tt0903747:1:2",
-        "position_ms":900000,"duration_ms":3000000,"watched_add_ms":900000,"meta":{"name":"Breaking Bad"}})).await.unwrap();
+    b.execute(json!({"op":"set_library","type":"movie","id":"tt0000001","addon_url":CINEMETA,"saved":true,"meta":{"name":"Sample Film"}})).await.unwrap();
+    b.execute(json!({"op":"progress","type":"series","id":"tt0000002","addon_url":CINEMETA,"video_id":"tt0000002:1:2",
+        "position_ms":900000,"duration_ms":3000000,"watched_add_ms":900000,"meta":{"name":"Sample Series"}})).await.unwrap();
 
     // Sync A and B into C, and cross-sync A <-> B.
     let ca = changes(&a, 0).await;
@@ -255,12 +255,12 @@ async fn three_devices_converge_with_independent_episodes_and_deletions() {
     // Every device should have S1 E1 watched and both titles present.
     for dev in [&a, &b, &c] {
         let watched = dev
-            .execute(json!({"op":"watched_videos","type":"series","id":"tt0903747"}))
+            .execute(json!({"op":"watched_videos","type":"series","id":"tt0000002"}))
             .await
             .unwrap();
-        assert_eq!(watched["video_ids"], json!(["tt0903747:1:1"]));
+        assert_eq!(watched["video_ids"], json!(["tt0000002:1:1"]));
         assert_eq!(
-            item(dev, "movie", "tt1375666").await["library"],
+            item(dev, "movie", "tt0000001").await["library"],
             json!(true)
         );
     }
@@ -301,7 +301,7 @@ async fn sqlite_indexes_and_permissions_cover_hot_queries() {
         playback_plan.contains("playback_updated"),
         "expected playback_updated index, got: {playback_plan}"
     );
-    let lookup_plan = plan("SELECT key FROM media WHERE type='series' AND raw_id='tt0903747'");
+    let lookup_plan = plan("SELECT key FROM media WHERE type='series' AND raw_id='tt0000002'");
     assert!(
         lookup_plan.contains("media_lookup"),
         "expected media_lookup index, got: {lookup_plan}"

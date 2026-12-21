@@ -313,28 +313,131 @@ func mimeForFileName(name string) string {
 }
 
 var (
-	reSeasonEpHint  = regexp.MustCompile(`(?i)s0*(\d+)[\s._-]*e0*(\d+)`)
-	reColonEpHint   = regexp.MustCompile(`:(\d+):(\d+)$`)
-	reStandaloneNum = regexp.MustCompile(`^\d+$`)
+	reAnimeIDHint     = regexp.MustCompile(`(?i)^(?:kitsu|mal|anilist|anidb):[^:]+:0*(\d+)$`)
+	reSeasonEpHint    = regexp.MustCompile(`(?i)s0*(\d+)[\s._-]*e0*(\d+)`)
+	reColonEpHint     = regexp.MustCompile(`:(\d+):(\d+)$`)
+	reEpOnlyHint      = regexp.MustCompile(`(?i)^(?:e(?:p(?:isode)?)?[\s._-]*)?0*(\d+)$`)
+	reMultiSeasonPath = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:s|seasons?)\s*0*\d{1,2}\s*(?:[-~+&/]|to)\s*s?0*\d{1,2}(?:$|[^a-z0-9])`)
+	rePathSeasonWord  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:season|saison)\s*0*(\d{1,2})(?:$|[^a-z0-9])|(?:^|[^a-z0-9])0*(\d{1,2})(?:st|nd|rd|th)\s+season(?:$|[^a-z0-9])`)
+	rePathSOnly       = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])s0*(\d{1,2})(?:v\d+)?(?:$|[^a-z0-9])`)
+	reAnimeExtraBase  = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(])(?:ncop|nced|op|ed|pv|cm|sp|ova|oad|oav)\d{0,2}(?:v\d+)?(?:$|[\s._\-\]\)])|(?:^|[\s._\-\[\(])(?:recap|preview|menu|trailer|special(?:\s*\d+)?)(?:$|[\s._\-\]\)])|\b(?:the[\s._-]+)?(?:movie|motion[\s._-]+picture|bdmv)\b`)
+	reBracketOrParen  = regexp.MustCompile(`\[[^\[\]]*\]|\([^\(\)]*\)`)
+	reEpKeywordBase   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:ep\.?|episode|capitulo)[\s._-]*0*(\d{1,4})(?:v\d+)?(?:$|[^a-z0-9])`)
+	reNonAlnumSplit   = regexp.MustCompile(`[^a-zA-Z0-9]+`)
+	reTechTokenGo     = regexp.MustCompile(`(?i)^(?:480p|576p|720p|1080p|1440p|2160p|4k|8k|uhd|fhd|hd|\d{3,4}x\d{3,4}|bd|bdrip|brrip|bluray|blu|web|webdl|webrip|hdtv|dvdrip|remux|bdremux|x264|x265|h264|h265|hevc|avc|av1|10bit|hi10p|hi10|8bit|hdr\d*|dv|dovi|sdr|aac\d*|flac\d*|flacx\d|opus\d*|ac3|eac3|ddp?\d*|dts|truehd|dual|multi|dub|sub|subs|subbed)$`)
 )
 
-func selectTargetFile(t *torrent.Torrent, fileIdx *int, episodeHint string) (*torrent.File, int, error) {
-	files := t.Files()
-	if len(files) == 0 {
-		return nil, -1, errors.New("torrent contains no files")
+func detectSegmentSeason(seg string) (int, bool) {
+	if reMultiSeasonPath.MatchString(seg) {
+		return 0, false
 	}
-	if fileIdx != nil && *fileIdx >= 0 && *fileIdx < len(files) {
-		f := files[*fileIdx]
-		if len(files) == 1 || isVideoFileName(f.DisplayPath()) || f.Length() > 0 {
-			return f, *fileIdx, nil
+	if m := rePathSeasonWord.FindStringSubmatch(seg); len(m) == 3 {
+		raw := m[1]
+		if raw == "" {
+			raw = m[2]
+		}
+		if n, err := strconv.Atoi(raw); err == nil {
+			return n, true
+		}
+	}
+	if m := rePathSOnly.FindStringSubmatch(seg); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func detectPathSeason(relPath string) (int, bool) {
+	parts := strings.Split(strings.ReplaceAll(relPath, "\\", "/"), "/")
+	// Walk from innermost file/subfolder outward so a root multi-season pack folder never shadows a `Season 1/` subfolder.
+	for i := len(parts) - 1; i >= 0; i-- {
+		if s, ok := detectSegmentSeason(parts[i]); ok {
+			return s, true
+		}
+	}
+	return 0, false
+}
+
+func parseAnimeBaseEpisode(baseName string) (ep int, stem string, ok bool) {
+	ext := filepath.Ext(baseName)
+	noExt := strings.TrimSuffix(baseName, ext)
+	if m := reEpKeywordBase.FindStringSubmatchIndex(noExt); m != nil {
+		num, err := strconv.Atoi(noExt[m[2]:m[3]])
+		if err == nil && num > 0 {
+			pref := reBracketOrParen.ReplaceAllString(noExt[:m[0]], " ")
+			toks := reNonAlnumSplit.Split(strings.ToLower(pref), -1)
+			var clean []string
+			for _, tk := range toks {
+				if tk != "" {
+					clean = append(clean, tk)
+				}
+			}
+			return num, strings.Join(clean, " "), true
+		}
+	}
+	cleaned := reBracketOrParen.ReplaceAllString(noExt, " ")
+	rawToks := reNonAlnumSplit.Split(cleaned, -1)
+	var cut []string
+	for _, tk := range rawToks {
+		if tk == "" {
+			continue
+		}
+		if len(cut) > 0 && reTechTokenGo.MatchString(tk) {
+			break
+		}
+		cut = append(cut, tk)
+	}
+	for len(cut) > 1 {
+		last := strings.ToLower(cut[len(cut)-1])
+		if last == "rev" || last == "proper" || last == "repack" || (strings.HasPrefix(last, "v") && len(last) <= 3 && last[1] >= '0' && last[1] <= '9') {
+			cut = cut[:len(cut)-1]
+			continue
+		}
+		break
+	}
+	if len(cut) >= 2 {
+		if val, err := strconv.Atoi(cut[len(cut)-1]); err == nil && val > 0 && val <= 1999 && !(val >= 1900 && val <= 2099) {
+			var stemToks []string
+			for _, tk := range cut[:len(cut)-1] {
+				if y, yerr := strconv.Atoi(tk); yerr == nil && y >= 1900 && y <= 2099 && len(stemToks) > 0 {
+					continue
+				}
+				stemToks = append(stemToks, strings.ToLower(tk))
+			}
+			return val, strings.Join(stemToks, " "), true
+		}
+	}
+	// Standalone numeric filename inside a season folder (e.g. `Season 1/02.mkv`).
+	if len(cut) == 1 {
+		if val, err := strconv.Atoi(cut[0]); err == nil && val > 0 && val <= 999 {
+			return val, "", true
+		}
+	}
+	return 0, "", false
+}
+
+func pickTargetPath(paths []string, lengths []int64, fileIdx *int, episodeHint string) (int, error) {
+	if len(paths) == 0 {
+		return -1, errors.New("torrent contains no files")
+	}
+	if fileIdx != nil && *fileIdx >= 0 && *fileIdx < len(paths) {
+		if len(paths) == 1 || isVideoFileName(paths[*fileIdx]) || lengths[*fileIdx] > 0 {
+			return *fileIdx, nil
 		}
 	}
 
 	hint := strings.TrimSpace(episodeHint)
 	if hint != "" {
-		var season, ep int
+		var season, ep, absEp int
 		hasSE := false
-		if m := reSeasonEpHint.FindStringSubmatch(hint); len(m) == 3 {
+		if baseHint, absPart, ok := strings.Cut(hint, "#"); ok {
+			hint = strings.TrimSpace(baseHint)
+			absEp, _ = strconv.Atoi(strings.TrimSpace(absPart))
+		}
+		if m := reAnimeIDHint.FindStringSubmatch(hint); len(m) == 2 {
+			ep, _ = strconv.Atoi(m[1])
+		} else if m := reSeasonEpHint.FindStringSubmatch(hint); len(m) == 3 {
 			season, _ = strconv.Atoi(m[1])
 			ep, _ = strconv.Atoi(m[2])
 			hasSE = true
@@ -342,57 +445,142 @@ func selectTargetFile(t *torrent.Torrent, fileIdx *int, episodeHint string) (*to
 			season, _ = strconv.Atoi(m[1])
 			ep, _ = strconv.Atoi(m[2])
 			hasSE = true
+		} else if m := reEpOnlyHint.FindStringSubmatch(hint); len(m) == 2 {
+			ep, _ = strconv.Atoi(m[1])
 		}
+
 		if hasSE && ep > 0 {
-			pat := regexp.MustCompile(fmt.Sprintf(`(?i)(?:\bs0*%d[\s._-]*e0*%d\b|\b0*%dx0*%d\b)`, season, ep, season, ep))
-			var best *torrent.File
+			pat := regexp.MustCompile(fmt.Sprintf(`(?i)(?:^|[^a-z0-9])(?:s0*%d[\s._-]*e0*%d|0*%dx0*%d)(?:v\d+)?(?:$|[^a-z0-9])`, season, ep, season, ep))
 			bestIdx := -1
-			for idx, f := range files {
-				p := f.DisplayPath()
+			for idx, p := range paths {
 				if isVideoFileName(p) && pat.MatchString(p) {
-					if best == nil || f.Length() > best.Length() {
-						best = f
+					if bestIdx < 0 || lengths[idx] > lengths[bestIdx] {
 						bestIdx = idx
 					}
 				}
 			}
-			if best != nil {
-				return best, bestIdx, nil
+			if bestIdx >= 0 {
+				return bestIdx, nil
 			}
-		} else if reStandaloneNum.MatchString(hint) {
-			epNum, _ := strconv.Atoi(hint)
-			if epNum > 0 {
-				pat := regexp.MustCompile(fmt.Sprintf(`(?i)(?:^|[\s._\-\[eE])0*%d(?:v\d+)?(?:[\s._\-\]\()]|\.[a-z0-9]+$)`, epNum))
-				for idx, f := range files {
-					if isVideoFileName(f.DisplayPath()) && pat.MatchString(filepath.Base(f.DisplayPath())) {
-						return f, idx, nil
+			if absEp > ep {
+				absPat := regexp.MustCompile(fmt.Sprintf(`(?i)(?:^|[^a-z0-9])s0*(?:1|%d)[\s._-]*e0*%d(?:v\d+)?(?:$|[^a-z0-9])`, season, absEp))
+				for idx, p := range paths {
+					if isVideoFileName(p) && absPat.MatchString(p) {
+						if bestIdx < 0 || lengths[idx] > lengths[bestIdx] {
+							bestIdx = idx
+						}
 					}
 				}
+				if bestIdx >= 0 {
+					return bestIdx, nil
+				}
+			}
+		}
+
+		if ep > 0 {
+			type cand struct {
+				idx         int
+				seasonExact bool
+				isAbsMatch  bool
+				stem        string
+				length      int64
+			}
+			var cands []cand
+			shortestStem := -1
+			for idx, p := range paths {
+				if !isVideoFileName(p) {
+					continue
+				}
+				base := filepath.Base(strings.ReplaceAll(p, "\\", "/"))
+				noExt := strings.TrimSuffix(base, filepath.Ext(base))
+				if (!hasSE || season > 0) && reAnimeExtraBase.MatchString(noExt) {
+					continue
+				}
+				pSeason, pHasSeason := detectPathSeason(p)
+				gotEp, stem, ok := parseAnimeBaseEpisode(base)
+				if !ok {
+					continue
+				}
+				isAbs := absEp > ep && gotEp == absEp
+				if gotEp != ep && !isAbs {
+					continue
+				}
+				if hasSE && pHasSeason && pSeason != season && !(isAbs && pSeason == 1) {
+					continue
+				}
+				if stem != "" && (shortestStem < 0 || len(stem) < shortestStem) {
+					shortestStem = len(stem)
+				}
+				cands = append(cands, cand{
+					idx:         idx,
+					seasonExact: hasSE && pHasSeason && pSeason == season,
+					isAbsMatch:  isAbs,
+					stem:        stem,
+					length:      lengths[idx],
+				})
+			}
+			if len(cands) > 0 {
+				best := cands[0]
+				better := func(a, b cand) bool {
+					if a.seasonExact != b.seasonExact {
+						return a.seasonExact
+					}
+					if a.isAbsMatch != b.isAbsMatch {
+						return a.isAbsMatch
+					}
+					if hasSE && shortestStem > 0 && a.stem != "" && b.stem != "" && len(a.stem) != len(b.stem) {
+						if season <= 1 {
+							return len(a.stem) < len(b.stem)
+						}
+						aSeq := len(a.stem) > shortestStem
+						bSeq := len(b.stem) > shortestStem
+						if aSeq != bSeq {
+							return aSeq
+						}
+					}
+					return a.length > b.length
+				}
+				for _, c := range cands[1:] {
+					if better(c, best) {
+						best = c
+					}
+				}
+				return best.idx, nil
 			}
 		}
 	}
 
-	var bestVideo *torrent.File
 	bestVideoIdx := -1
-	var largestAny *torrent.File
 	largestAnyIdx := 0
-
-	for idx, f := range files {
-		if largestAny == nil || f.Length() > largestAny.Length() {
-			largestAny = f
+	for idx, p := range paths {
+		if lengths[idx] > lengths[largestAnyIdx] {
 			largestAnyIdx = idx
 		}
-		if isVideoFileName(f.DisplayPath()) {
-			if bestVideo == nil || f.Length() > bestVideo.Length() {
-				bestVideo = f
+		if isVideoFileName(p) {
+			if bestVideoIdx < 0 || lengths[idx] > lengths[bestVideoIdx] {
 				bestVideoIdx = idx
 			}
 		}
 	}
-	if bestVideo != nil {
-		return bestVideo, bestVideoIdx, nil
+	if bestVideoIdx >= 0 {
+		return bestVideoIdx, nil
 	}
-	return largestAny, largestAnyIdx, nil
+	return largestAnyIdx, nil
+}
+
+func selectTargetFile(t *torrent.Torrent, fileIdx *int, episodeHint string) (*torrent.File, int, error) {
+	files := t.Files()
+	paths := make([]string, len(files))
+	lengths := make([]int64, len(files))
+	for i, f := range files {
+		paths[i] = f.DisplayPath()
+		lengths[i] = f.Length()
+	}
+	idx, err := pickTargetPath(paths, lengths, fileIdx, episodeHint)
+	if err != nil {
+		return nil, -1, err
+	}
+	return files[idx], idx, nil
 }
 
 type ringTrackingReadSeeker struct {

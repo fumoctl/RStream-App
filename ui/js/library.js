@@ -10,6 +10,7 @@ import {
   fallbackImgHtml,
   posterCardHtml,
   formatBytes,
+  isFilmKind,
 } from "./api.js";
 import { icons, iconBtn } from "./icons.js";
 
@@ -34,9 +35,9 @@ function matchesFilter(filterId, item) {
     case "all":
       return true;
     case "movies":
-      return m.kind === "movie";
+      return isFilmKind(m.kind);
     case "series":
-      return m.kind !== "movie";
+      return !isFilmKind(m.kind);
     case "in_progress":
       return inProg;
     case "watched":

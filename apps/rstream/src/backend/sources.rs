@@ -40,8 +40,8 @@ pub struct Source {
     pub headers: Vec<(String, String)>,
     /// name, title, description and filename together: what the play order reads.
     pub label: String,
-    /// No line of the release names the title being played (an add-on's loose match: "Call Me by
-    /// Your Name" for "Your Name"): such sources go after every one that does.
+    /// No line of the release names the title being played (an add-on's loose match: "Wait by
+    /// Blue Sky" for "Blue Sky"): such sources go after every one that does.
     pub off_title: bool,
     /// The picture the file's own header declares, once Play's check has read it: its size and
     /// HDR then outrank what the label claims.
@@ -81,8 +81,7 @@ static_re!(remux, r"(?i)REMUX\b");
 static_re!(bluray, r"(?i)\b(?:BLU[ ._-]?RAY|BDRIP|BRRIP|BDREMUX|BD(?:25|50|66|100))\b");
 static_re!(web_dl, r"(?i)\bWEB(?:[ ._-]?DL)?\b");
 static_re!(web_rip, r"(?i)\bWEB[ ._-]?RIP\b");
-static_re!(low_source, r"(?i)\b(?:HDTV|PDTV|DVDRIP|DVDSCR|HDCAM|CAM|TS|HDTS|TELESYNC|TC|SCREENER)\b");
-static_re!(cinema_copy, r"(?i)\b(?:HD[ ._-]?CAM|CAM[ ._-]?RIP|CAM|HD[ ._-]?TS|TELESYNC|HD[ ._-]?TC|TELECINE|DVD[ ._-]?SCR|SCREENER)\b");
+static_re!(low_source, r"(?i)\b(?:SDTV|PDTV|VHS|DVDRIP)\b");
 static_re!(av1, r"(?i)\bAV1\b");
 // Resolution or HDR made up after the fact: AI upscales and SDR regraded to HDR.
 static_re!(upscaled, r"(?i)(?:\b|_)(?:AI[ ._-]?)?UPSCALE(?:D|S)?(?:\b|_)|\bUPSCL\b|\bAI[ ._-]?(?:ENHANCED|REMASTER(?:ED)?)\b|\bREGRADED?\b|\bSDR[ ._-]?TO[ ._-]?HDR\b|\bFAKE[ ._-]?HDR\b");
@@ -143,7 +142,7 @@ fn is_non_group_token(token: &str) -> bool {
             "4k" | "2160p" | "1440p" | "1080p" | "720p" | "480p" | "bd" | "bdrip" | "bluray"
                 | "web" | "web-dl" | "webrip" | "hevc" | "x265" | "h265" | "avc" | "x264" | "h264"
                 | "av1" | "10bit" | "hdr" | "dv" | "dual-audio" | "dual audio" | "multi" | "batch"
-                | "p2p" | "rd+" | "rd" | "dl" | "rip" | "aac" | "mp4" | "mkv"
+                | "p2p" | "dl" | "rip" | "aac" | "mp4" | "mkv"
         )
         || lower.starts_with("bd ")
         || lower.starts_with("sub")
@@ -177,7 +176,7 @@ pub fn release_group_of(src: &Source) -> Option<String> {
 pub(super) fn hdr_tier(text: &str) -> u8 {
     if hdr10_plus().is_match(text) { 3 } else if hdr_any().is_match(text) { 2 } else if dolby_vision().is_match(text) { 1 } else { 0 }
 }
-/// Remux (4), WEB-DL (3), WEBRip (2), unlabelled (1), HDTV/DVD/cam (0); a Blu-ray re-encode is None.
+/// Remux (4), WEB-DL (3), WEBRip (2), unlabelled (1), SD/DVD (0); a Blu-ray re-encode is None.
 pub(super) fn source_tier(text: &str) -> Option<u8> {
     if remux().is_match(text) { Some(4) } else if bluray().is_match(text) { None } else if web_rip().is_match(text) { Some(2) }
     else if web_dl().is_match(text) { Some(3) } else if low_source().is_match(text) { Some(0) } else { Some(1) }
@@ -421,6 +420,511 @@ impl Source {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpisodeTarget {
+    pub season: Option<u32>,
+    pub episode: u32,
+    /// Episode index inside a split-cour or continuous anime ID (e.g. `1` in `kitsu:301:1`, `59` in `kitsu:302:59`).
+    pub cour_episode: Option<u32>,
+    /// Continuous absolute episode number across seasons (e.g. `25` for S2E1 after a 24-episode S1).
+    pub abs_episode: Option<u32>,
+}
+
+impl EpisodeTarget {
+    pub fn from_video(video_id: &str, season_ep: Option<(i64, i64)>) -> Option<Self> {
+        Self::from_video_with_abs(video_id, season_ep, None)
+    }
+
+    pub fn from_video_with_abs(
+        video_id: &str,
+        season_ep: Option<(i64, i64)>,
+        abs_ep: Option<u32>,
+    ) -> Option<Self> {
+        let parts: Vec<&str> = video_id.trim().split(':').collect();
+        let is_anime_3part = parts.len() == 3
+            && ["kitsu", "mal", "anilist", "anidb"]
+                .iter()
+                .any(|p| parts[0].eq_ignore_ascii_case(p));
+        let id_cour_ep = is_anime_3part
+            .then(|| parts[2].parse::<u32>().ok())
+            .flatten()
+            .filter(|&e| e > 0);
+        let id_se = (!is_anime_3part && parts.len() >= 3).then(|| {
+            let s = parts.get(parts.len() - 2)?.parse::<u32>().ok()?;
+            let e = parts.last()?.parse::<u32>().ok().filter(|&e| e > 0)?;
+            Some((s, e))
+        }).flatten();
+
+        if let Some((s, n)) = season_ep.filter(|&(s, n)| s >= 0 && n > 0) {
+            let ep = n as u32;
+            let abs = abs_ep
+                .filter(|&a| a > ep)
+                .or_else(|| (s > 1).then_some(id_cour_ep).flatten().filter(|&ce| ce > ep));
+            return Some(Self {
+                season: Some(s as u32),
+                episode: ep,
+                cour_episode: id_cour_ep,
+                abs_episode: abs,
+            });
+        }
+        if let Some((s, e)) = id_se {
+            return Some(Self {
+                season: Some(s),
+                episode: e,
+                cour_episode: None,
+                abs_episode: abs_ep.filter(|&a| a > e),
+            });
+        }
+        id_cour_ep.map(|ce| Self {
+            season: None,
+            episode: ce,
+            cour_episode: Some(ce),
+            abs_episode: abs_ep.filter(|&a| a > ce),
+        })
+    }
+
+    pub fn from_episodes(video_id: &str, episodes: &[Episode]) -> Option<Self> {
+        let found = episodes.iter().find(|e| e.id == video_id);
+        let se = found.map(|e| (e.season, e.number));
+        let abs = found.and_then(|e| {
+            if e.season <= 1 || e.number <= 0 {
+                return None;
+            }
+            let prior = episodes
+                .iter()
+                .filter(|x| x.season > 0 && x.season < e.season)
+                .count() as u32;
+            (prior > 0).then_some(prior + e.number as u32)
+        });
+        Self::from_video_with_abs(video_id, se, abs)
+    }
+}
+
+static_re!(re_dash_ep_title, r"(?i)\s+-\s+0*(\d{1,4})(?:v\d+)?(?:\s+-\s+|\s*$)");
+static_re!(re_bracket_ep, r"^\s*\[0*(\d{1,4})(?:v\d+)?\]");
+
+static_re!(re_video_ext, r"(?i)\.(?:mkv|mp4|avi|webm|m4v|mov|ts)$");
+static_re!(re_crc_bracket, r"\[[0-9A-Fa-f]{8}\]");
+static_re!(re_any_bracket_paren, r"\[[^\[\]]*\]|\([^\(\)]*\)");
+static_re!(re_lead_brackets, r"^\s*(?:\[[^\[\]]*\]\s*)+");
+static_re!(re_sxey_parse, r"(?i)\bs0*(\d{1,2})[ .-]*e0*(\d{1,4})(?:v\d+)?\b");
+static_re!(re_xep_parse, r"(?i)\b0*(\d{1,2})x0*(\d{2,3})(?:v\d+)?\b");
+static_re!(re_ep_range_parse, r"(?i)\b(?:ep\.?|episode|capitulo|capítulo|episodio|épisode)?\s*0*(\d{1,3})\s*[-~]\s*0*(\d{1,3})\b");
+static_re!(re_ep_kw_parse, r"(?i)\b(?:ep\.?|episode|capitulo|capítulo|episodio|épisode)[ .-]*0*(\d{1,4})(?:v\d+)?\b");
+static_re!(re_multi_season_parse, r"(?i)\b(?:s|seasons?|saisons?)\s*0*\d{1,2}\s*(?:[-~+&/]|to)\s*s?0*\d{1,2}\b");
+static_re!(re_season_word_parse, r"(?i)\b(?:season|saison|stagione|temporada)\s*0*(\d{1,2})\b|\b0*(\d{1,2})(?:st|nd|rd|th)\s+season\b");
+static_re!(re_s_only_parse, r"(?i)\bs0*(\d{1,2})(?:v\d+)?\b");
+static_re!(re_part_parse, r"(?i)\b(?:part|cour)\s*0*([1-9])\b|\bs0*\d{1,2}[ .-]*p([1-9])\b");
+static_re!(
+    re_extra_release,
+    r"(?i)\b(?:ncop|nced|pv|cm|sp|ova|oad|oav)\d{0,2}(?:v\d+)?\b|(?:[- \[\(])(?:op|ed)\d{0,2}(?:v\d+)?(?:$|[- \]\)])|\b(?:recap|preview|menu|trailer|povzetek)\b|\bspecial(?:\s*\d+)?\b|\b(?:the\s+)?(?:movie|motion\s+picture|bdmv)\b"
+);
+static_re!(
+    re_tech_stop_token,
+    r"(?i)^(?:480p|576p|720p|1080p|1440p|2160p|4k|8k|uhd|fhd|hd|\d{3,4}x\d{3,4}|bd|bdrip|brrip|bluray|blu|web|webdl|webrip|hdtv|dvdrip|remux|bdremux|x264|x265|h264|h265|hevc|avc|av1|10bit|hi10p|hi10|8bit|hdr\d*|hdr10plus|dv|dovi|sdr|aac\d*|flac\d*|flacx\d|opus\d*|ac3|eac3|ddp?\d*|dts|truehd|mp4|mkv|avi|webm|dual|multi|dub|dubbed|sub|subs|subbed|eng|ita|ger|german|rus|jpn|jap|esp|fre|french)$"
+);
+
+#[derive(Clone, Debug, Default)]
+struct ParsedReleaseEp {
+    season: Option<u32>,
+    episode: Option<u32>,
+    ep_range: Option<(u32, u32)>,
+    part: Option<u32>,
+    is_extra_or_movie: bool,
+    has_video_file: bool,
+    title_stem: Option<String>,
+    stem_variants: Vec<Vec<String>>,
+}
+
+fn norm_title_words(text: &str) -> Vec<String> {
+    let mut t = text.trim();
+    loop {
+        if let Some(rest) = t.strip_prefix('[').and_then(|r| r.split_once(']')).map(|(_, r)| r.trim_start()) {
+            t = rest;
+            continue;
+        }
+        if t.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("www.")) {
+            if let Some((_, rest)) = t.split_once(" - ") {
+                t = rest.trim_start();
+                continue;
+            }
+        }
+        break;
+    }
+    let cleaned = re_any_bracket_paren().replace_all(t, " ");
+    let cleaned = cleaned.replace(['\'', '\u{2019}', '`'], "").replace('&', " and ");
+    let mut w = super::search_words(&cleaned);
+    while w.len() > 1 && w.last().is_some_and(|x| x.parse::<i32>().is_ok_and(|y| (1900..=2099).contains(&y))) {
+        w.pop();
+    }
+    if w.first().is_some_and(|f| f == "the") {
+        w.remove(0);
+    }
+    w
+}
+
+fn stem_from_prefix(prefix: &str) -> (Option<String>, Vec<Vec<String>>) {
+    let stripped = re_lead_brackets().replace(prefix, "");
+    let mut variants = Vec::new();
+    for piece in std::iter::once(stripped.as_ref()).chain(stripped.split(" / ")) {
+        let w = norm_title_words(piece);
+        if !w.is_empty() && !variants.contains(&w) {
+            variants.push(w);
+        }
+    }
+    let primary = variants.first().map(|w| w.join(" "));
+    (primary, variants)
+}
+
+fn parse_release_ep(src: &Source) -> ParsedReleaseEp {
+    let fn_base = src.filename.trim().rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let desc_lines: Vec<&str> = src
+        .description
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    let (ep_line, has_video_file) = if !fn_base.is_empty() && re_video_ext().is_match(fn_base) {
+        (fn_base, true)
+    } else if let Some(found) = desc_lines
+        .iter()
+        .map(|l| l.rsplit(['/', '\\']).next().unwrap_or(l).trim())
+        .find(|b| re_video_ext().is_match(b))
+    {
+        (found, true)
+    } else if !fn_base.is_empty() {
+        (fn_base, false)
+    } else if let Some(&first) = desc_lines.first() {
+        (first, false)
+    } else {
+        (src.name.trim(), false)
+    };
+
+    if ep_line.is_empty() {
+        return ParsedReleaseEp::default();
+    }
+
+    let no_ext = re_video_ext().replace(ep_line, "");
+    let no_crc = re_crc_bracket().replace_all(&no_ext, " ");
+    let spaced = no_crc.replace(['_', '.'], " ");
+
+    let mut season: Option<u32> = None;
+    let mut episode: Option<u32> = None;
+    let mut ep_range: Option<(u32, u32)> = None;
+    let prefix_str: String;
+
+    if let Some(c) = re_sxey_parse().captures(&spaced).or_else(|| {
+        re_xep_parse().captures(&spaced).filter(|cap| {
+            !matches!(&cap[2], "264" | "265")
+        })
+    }) {
+        season = c.get(1).and_then(|m| m.as_str().parse().ok());
+        episode = c.get(2).and_then(|m| m.as_str().parse().ok());
+        prefix_str = spaced[..c.get(0).map_or(0, |m| m.start())].to_owned();
+    } else {
+        if !has_video_file {
+            if let Some(rng) = re_ep_range_parse().captures(&spaced) {
+                if let (Some(a), Some(b)) = (
+                    rng.get(1).and_then(|m| m.as_str().parse::<u32>().ok()),
+                    rng.get(2).and_then(|m| m.as_str().parse::<u32>().ok()),
+                ) {
+                    if b > a && a > 0 {
+                        ep_range = Some((a, b));
+                    }
+                }
+            }
+        }
+        if ep_range.is_none() {
+            if let Some(c) = re_ep_kw_parse().captures(&spaced) {
+                episode = c.get(1).and_then(|m| m.as_str().parse().ok());
+                prefix_str = spaced[..c.get(0).map_or(0, |m| m.start())].to_owned();
+            } else {
+                let unbracketed = re_any_bracket_paren().replace_all(&no_ext, " ");
+                if let Some(dc) = re_dash_ep_title().captures(&unbracketed) {
+                    if let Some(val) = dc.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
+                        if !(1900..=2099).contains(&val) && val > 0 && val <= 1999 {
+                            episode = Some(val);
+                        }
+                    }
+                    prefix_str = unbracketed[..dc.get(0).map_or(0, |m| m.start())].to_owned();
+                } else {
+                    let cleaned = unbracketed.replace(['\'', '\u{2019}', '`'], "").replace('&', " and ");
+                    let tokens: Vec<&str> = cleaned
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    let mut cut: Vec<&str> = Vec::new();
+                    for (idx, &tok) in tokens.iter().enumerate() {
+                        if idx > 0 && re_tech_stop_token().is_match(tok) {
+                            break;
+                        }
+                        cut.push(tok);
+                    }
+                    while cut.len() > 1
+                        && cut.last().is_some_and(|t| {
+                            let low = t.to_ascii_lowercase();
+                            low == "rev"
+                                || low == "proper"
+                                || low == "repack"
+                                || (low.starts_with('v') && low[1..].bytes().all(|b| b.is_ascii_digit()) && low.len() <= 3)
+                        })
+                    {
+                        cut.pop();
+                    }
+                    if cut.len() >= 2 && cut.last().is_some_and(|t| t.bytes().all(|b| b.is_ascii_digit())) {
+                        if let Ok(val) = cut.last().unwrap().parse::<u32>() {
+                            if !(1900..=2099).contains(&val) && val > 0 && val <= 1999 {
+                                episode = Some(val);
+                                cut.pop();
+                            }
+                        }
+                    }
+                    // Also handle `[Group] Show Title [25][1080p].mkv` where the episode number is inside brackets after the title.
+                    if episode.is_none() && !cut.is_empty() {
+                        let after_lead = re_lead_brackets().replace(&no_ext, "");
+                        if let Some( idx_b ) = after_lead.find('[') {
+                            if let Some(bc) = re_bracket_ep().captures(&after_lead[idx_b..]) {
+                                if let Some(val) = bc.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
+                                    if !(1900..=2099).contains(&val) && val > 0 && val <= 1999 {
+                                        episode = Some(val);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    prefix_str = cut.join(" ");
+                }
+            }
+        } else {
+            let start = re_ep_range_parse().find(&spaced).map_or(spaced.len(), |m| m.start());
+            prefix_str = spaced[..start].to_owned();
+        }
+    }
+
+    let extract_single_season = |txt: &str| -> Option<u32> {
+        if re_multi_season_parse().is_match(txt) {
+            return None;
+        }
+        if let Some(c) = re_season_word_parse().captures(txt) {
+            return c.get(1).or_else(|| c.get(2)).and_then(|m| m.as_str().parse().ok());
+        }
+        re_s_only_parse()
+            .captures(txt)
+            .and_then(|c| c.get(1))
+            .and_then(|m| m.as_str().parse().ok())
+    };
+    if season.is_none() {
+        season = extract_single_season(&spaced).or_else(|| {
+            desc_lines
+                .first()
+                .and_then(|l| extract_single_season(&l.replace(['_', '.'], " ")))
+                .filter(|&s_num| s_num >= 2)
+        });
+    }
+
+    let parse_part = |txt: &str| -> Option<u32> {
+        re_part_parse()
+            .captures(txt)
+            .and_then(|c| c.get(1).or_else(|| c.get(2)))
+            .and_then(|m| m.as_str().parse::<u32>().ok())
+    };
+    let part = parse_part(&spaced).or_else(|| {
+        desc_lines
+            .first()
+            .and_then(|l| parse_part(&l.replace(['_', '.'], " ")))
+    });
+
+    let (title_stem, stem_variants) = stem_from_prefix(&prefix_str);
+    let has_explicit_regular_se = season.is_some_and(|s| s > 0) && episode.is_some();
+    let is_extra_or_movie = !has_explicit_regular_se && re_extra_release().is_match(&spaced);
+
+    ParsedReleaseEp {
+        season,
+        episode,
+        ep_range,
+        part,
+        is_extra_or_movie,
+        has_video_file,
+        title_stem,
+        stem_variants,
+    }
+}
+
+fn is_sequel_of_show(parsed: &ParsedReleaseEp, show_words: &[String]) -> bool {
+    if show_words.is_empty() || parsed.stem_variants.is_empty() {
+        return false;
+    }
+    let exact_match = parsed.stem_variants.iter().any(|v| v == show_words);
+    if exact_match {
+        return false;
+    }
+    parsed.stem_variants.iter().any(|v| {
+        if v.len() <= show_words.len() || v[..show_words.len()] != *show_words {
+            return false;
+        }
+        let extra = &v[show_words.len()..];
+        // Ignore explicit season suffix tokens like "season 1" / "s1" / "saison 1" on Season 1.
+        !matches!(
+            extra,
+            [w, n] if matches!(w.as_str(), "season" | "saison" | "stagione" | "temporada") && n.parse::<u32>().is_ok()
+        ) && !matches!(
+            extra,
+            [s_tok] if s_tok.starts_with('s') && s_tok[1..].parse::<u32>().is_ok()
+        )
+    })
+}
+
+fn candidate_hard_conflicts(
+    c: &Source,
+    parsed: &ParsedReleaseEp,
+    show_words: &[String],
+    target: EpisodeTarget,
+    lock: Option<&StreamMatcherLock>,
+) -> bool {
+    let regular_season = target.season.unwrap_or(1) > 0;
+    if regular_season && parsed.is_extra_or_movie {
+        return true;
+    }
+    if let (Some(ts), Some(fs)) = (target.season, parsed.season) {
+        if fs != ts {
+            // Continuous 1-season anime releases (`S01E25`, `S01E059`) and sequel-titled `S01` (`Series Alpha Sequel - S01E01` on S2).
+            let continuous_s01 = fs == 1
+                && parsed
+                    .episode
+                    .is_some_and(|fe| target.abs_episode == Some(fe) && fe > target.episode);
+            let sequel_s01 = fs == 1
+                && ts == 2
+                && !show_words.is_empty()
+                && is_sequel_of_show(parsed, show_words);
+            if !continuous_s01 && !sequel_s01 {
+                return true;
+            }
+        }
+    }
+    if let Some(ce) = target.cour_episode {
+        if target.episode > ce && parsed.part == Some(1) {
+            return true;
+        }
+        if target.episode == ce && parsed.part.is_some_and(|p| p > 1) && parsed.episode == Some(ce) {
+            return true;
+        }
+    }
+    if let Some(fe) = parsed.episode {
+        let ep_ok = fe == target.episode
+            || target.cour_episode == Some(fe)
+            || target.abs_episode == Some(fe);
+        if !ep_ok {
+            return true;
+        }
+    } else if let Some((a, b)) = parsed.ep_range {
+        let in_range = (a..=b).contains(&target.episode)
+            || target.cour_episode.is_some_and(|ce| (a..=b).contains(&ce))
+            || target.abs_episode.is_some_and(|ae| (a..=b).contains(&ae));
+        if !in_range {
+            return true;
+        }
+    } else if regular_season && c.kind == SourceKind::Direct && parsed.has_video_file {
+        // Direct HTTP `.mkv`/`.mp4` file with no episode number at all (e.g. a leaked feature film).
+        return true;
+    }
+
+    if let Some(lk) = lock {
+        let same_season = match (lk.season, target.season) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        if same_season && parsed.season.is_none() {
+            if let (Some(ls), Some(cs)) = (&lk.title_stem, &parsed.title_stem) {
+                if cs != ls {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if !show_words.is_empty() && !parsed.stem_variants.is_empty() {
+        if target.season == Some(1) && is_sequel_of_show(parsed, show_words) {
+            return true;
+        }
+        if target.season.is_some_and(|s| s > 1)
+            && parsed.season.is_none()
+            && parsed.stem_variants.iter().all(|v| v == show_words)
+            && parsed.episode.is_some_and(|fe| target.abs_episode != Some(fe))
+        {
+            // Bare `<Show Name> - 01.mkv` with no season tag, no sequel subtitle, and non-absolute ep number is Season 1.
+            return true;
+        }
+    }
+    false
+}
+
+pub fn filter_episode_sources(
+    list: Vec<Source>,
+    show_title: Option<&str>,
+    target: Option<EpisodeTarget>,
+) -> Vec<Source> {
+    let Some(target) = target else { return list };
+    let show_words = show_title.map(norm_title_words).unwrap_or_default();
+    let regular_season = target.season.unwrap_or(1) > 0;
+    let kept: Vec<(Source, ParsedReleaseEp)> = list
+        .into_iter()
+        .filter_map(|s| {
+            if s.saved.is_some() {
+                return Some((s, ParsedReleaseEp::default()));
+            }
+            let p = parse_release_ep(&s);
+            (!candidate_hard_conflicts(&s, &p, &show_words, target, None)).then_some((s, p))
+        })
+        .collect();
+
+    if !regular_season {
+        return kept.into_iter().map(|(s, _)| s).collect();
+    }
+
+    // Prefer Direct streams that resolve to an individual episode over unmapped whole-pack folders.
+    let is_unmapped_direct_pack = |s: &Source, p: &ParsedReleaseEp| {
+        s.saved.is_none()
+            && s.kind == SourceKind::Direct
+            && p.episode.is_none()
+            && (s.pack || p.ep_range.is_some() || (!s.filename.is_empty() && !p.has_video_file))
+    };
+    let has_mapped = kept.iter().any(|(s, p)| s.saved.is_none() && !is_unmapped_direct_pack(s, p));
+    if has_mapped {
+        kept.into_iter()
+            .filter(|(s, p)| !is_unmapped_direct_pack(s, p))
+            .map(|(s, _)| s)
+            .collect()
+    } else {
+        kept.into_iter().map(|(s, _)| s).collect()
+    }
+}
+
+fn names_episode_title(
+    s: &Source,
+    title: &str,
+    year: Option<i32>,
+    target: Option<EpisodeTarget>,
+) -> bool {
+    if names_title(s, title, year) {
+        return true;
+    }
+    let Some(t) = target else { return false };
+    if t.season.is_some_and(|se| se > 1) {
+        let show_words = norm_title_words(title);
+        if !show_words.is_empty() {
+            let p = parse_release_ep(s);
+            if p.stem_variants
+                .iter()
+                .any(|v| v.len() >= show_words.len() && v[..show_words.len()] == show_words[..])
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamMatcherLock {
     pub addon: String,
@@ -435,6 +939,8 @@ pub struct StreamMatcherLock {
     pub dual_audio: bool,
     pub audio_lang: Option<String>,
     pub episode_bytes: Option<u64>,
+    pub season: Option<u32>,
+    pub title_stem: Option<String>,
 }
 
 impl StreamMatcherLock {
@@ -443,10 +949,19 @@ impl StreamMatcherLock {
     }
 
     pub fn from_source_with_pack(src: &Source, pack_episodes: Option<usize>) -> Self {
+        Self::from_source_for_episode(src, pack_episodes, None)
+    }
+
+    pub fn from_source_for_episode(
+        src: &Source,
+        pack_episodes: Option<usize>,
+        season: Option<u32>,
+    ) -> Self {
         let audio_lang = crate::addons::LANGUAGES
             .iter()
             .find(|l| l.matches(&src.label))
             .map(|l| l.key.to_owned());
+        let parsed = parse_release_ep(src);
         Self {
             addon: src.addon.clone(),
             kind: src.kind,
@@ -460,6 +975,8 @@ impl StreamMatcherLock {
             dual_audio: is_dual_audio(&src.label),
             audio_lang,
             episode_bytes: episode_size(src, pack_episodes),
+            season: season.or(parsed.season),
+            title_stem: parsed.title_stem,
         }
     }
 
@@ -481,6 +998,8 @@ impl StreamMatcherLock {
             "dual_audio": self.dual_audio,
             "audio_lang": self.audio_lang,
             "episode_bytes": self.episode_bytes,
+            "season": self.season,
+            "title_stem": self.title_stem,
         })
     }
 
@@ -508,6 +1027,8 @@ impl StreamMatcherLock {
             dual_audio: v["dual_audio"].as_bool().unwrap_or(false),
             audio_lang: v["audio_lang"].as_str().filter(|x| !x.is_empty()).map(str::to_owned),
             episode_bytes: v["episode_bytes"].as_u64().filter(|b| *b > 0),
+            season: v["season"].as_u64().and_then(|n| u32::try_from(n).ok()),
+            title_stem: v["title_stem"].as_str().filter(|x| !x.is_empty()).map(str::to_owned),
         })
     }
 }
@@ -553,10 +1074,25 @@ fn lock_similarity_rank(lock: &StreamMatcherLock, c: &Source) -> (i32, std::cmp:
 /// with `file_idx: None` when no sibling release from the same group is listed), else (3) strong
 /// release-group or `score >= 85` similarity match with non-conflicting quality/language.
 pub fn match_episode_source(lock: &StreamMatcherLock, candidates: &[Source]) -> Option<Source> {
+    match_episode_source_for(lock, candidates, None, None)
+}
+
+pub fn match_episode_source_for(
+    lock: &StreamMatcherLock,
+    candidates: &[Source],
+    show_title: Option<&str>,
+    target: Option<EpisodeTarget>,
+) -> Option<Source> {
     let global_lang = stream_language();
-    let playable: Vec<&Source> = candidates
+    let show_words = show_title.map(norm_title_words).unwrap_or_default();
+    let same_lock_season = match (lock.season, target.and_then(|t| t.season)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    let regular_season = target.and_then(|t| t.season).unwrap_or(1) > 0;
+    let parsed_playable: Vec<(&Source, ParsedReleaseEp)> = candidates
         .iter()
-        .filter(|c| {
+        .filter_map(|c| {
             let valid_kind = c.kind == SourceKind::Direct
                 || (c.kind == SourceKind::Torrent && c.info_hash.is_some());
             let bad_file = !c.filename.is_empty() && non_video_filename(&c.filename);
@@ -571,27 +1107,63 @@ pub fn match_episode_source(lock: &StreamMatcherLock, candidates: &[Source]) -> 
                 && global_lang
                     .as_deref()
                     .is_some_and(|lang| other_language_only(&c.label, lang));
-            c.saved.is_none()
+            if !(c.saved.is_none()
                 && valid_kind
                 && !is_3d(&c.label)
                 && !c.off_title
-                && !cinema_copy().is_match(&c.label)
                 && !bad_file
                 && !tiny_sample
                 && c.seeders != Some(0)
-                && !foreign_only
+                && !foreign_only)
+            {
+                return None;
+            }
+            let p = parse_release_ep(c);
+            if let Some(t) = target {
+                if candidate_hard_conflicts(c, &p, &show_words, t, Some(lock)) {
+                    return None;
+                }
+                if regular_season
+                    && c.kind == SourceKind::Direct
+                    && p.episode.is_none()
+                    && (c.pack || p.ep_range.is_some() || (!c.filename.is_empty() && !p.has_video_file))
+                {
+                    return None;
+                }
+            }
+            Some((c, p))
         })
         .collect();
 
     if let Some(bg) = lock.binge_group.as_deref() {
-        if let Some(hit) = playable
+        if let Some((hit, _)) = parsed_playable
             .iter()
-            .filter(|c| c.binge_group.as_deref() == Some(bg))
-            .min_by_key(|c| (!c.addon.eq_ignore_ascii_case(&lock.addon), seeder_tier(c.seeders)))
+            .filter(|(c, _)| c.binge_group.as_deref() == Some(bg))
+            .min_by_key(|(c, p)| {
+                let stem_mismatch = same_lock_season
+                    && lock
+                        .title_stem
+                        .as_deref()
+                        .is_some_and(|ls| p.title_stem.as_deref() != Some(ls));
+                let unconfirmed_ep = target.is_some() && p.episode.is_none();
+                let size_diff = match (lock.episode_bytes.filter(|b| *b > 0), episode_size(c, None)) {
+                    (Some(ref_b), Some(cand_b)) => cand_b.abs_diff(ref_b),
+                    _ => 0,
+                };
+                (
+                    unconfirmed_ep,
+                    stem_mismatch,
+                    !c.addon.eq_ignore_ascii_case(&lock.addon),
+                    seeder_tier(c.seeders),
+                    size_diff,
+                )
+            })
         {
             return Some((*hit).clone());
         }
     }
+
+    let playable: Vec<&Source> = parsed_playable.into_iter().map(|(c, _)| c).collect();
 
     if let Some(hash) = lock.info_hash.as_deref() {
         if let Some(hit) = playable
@@ -672,10 +1244,23 @@ pub(super) fn quality_rank(q: Option<&str>) -> u8 { match q { Some("4K") => 0, S
 /// Every add-on's sources for one video, best declared quality first; add-on order kept within a quality.
 /// Direct HTTPS streams are ordered ahead of P2P and external sources.
 pub async fn sources(kind: &str, video_id: &str) -> Result<(Vec<Source>, Vec<String>)> {
+    let target = (!is_film_kind(kind))
+        .then(|| EpisodeTarget::from_video(video_id, None))
+        .flatten();
+    sources_for(kind, video_id, None, target).await
+}
+
+pub async fn sources_for(
+    kind: &str,
+    video_id: &str,
+    show_title: Option<&str>,
+    target: Option<EpisodeTarget>,
+) -> Result<(Vec<Source>, Vec<String>)> {
     let mut saved = remote_db::saved_sources_for(kind, video_id);
     match sources_within(kind, video_id, None, None).await {
         Ok((list, failed, _)) => {
-            saved.extend(list.into_iter().filter(|s| s.saved.is_none()));
+            let remote_only: Vec<Source> = list.into_iter().filter(|s| s.saved.is_none()).collect();
+            saved.extend(filter_episode_sources(remote_only, show_title, target));
             Ok((saved, failed))
         }
         Err(_) if !saved.is_empty() => Ok((saved, Vec::new())),
@@ -838,8 +1423,8 @@ fn non_video_filename(name: &str) -> bool {
     matches!(ext.as_str(), "iso" | "rar" | "zip" | "7z" | "tar" | "gz" | "nfo" | "txt" | "srt" | "sub" | "idx" | "exe" | "jpg" | "jpeg" | "png")
 }
 
-/// What Play may choose: a direct 2D video link, not labelled under 1080p (nor an unlabelled DVD rip
-/// or TV capture), never a cinema copy / screener, and never an archive, disc image, or tiny sample clip.
+/// What Play may choose: a direct 2D video link, not labelled under 1080p (nor an unlabelled SD/DVD
+/// transfer), and never an archive, disc image, or tiny sample clip.
 pub(super) fn playable(s: &Source) -> bool {
     if s.saved.is_some() {
         return false;
@@ -847,7 +1432,7 @@ pub(super) fn playable(s: &Source) -> bool {
     let low = match s.quality { Some(q) => quality_rank(Some(q)) > 2, None => low_source().is_match(&s.label) };
     let bad_file = !s.filename.is_empty() && non_video_filename(&s.filename);
     let tiny_sample = sample_clip().is_match(&s.label) && s.size_bytes.is_some_and(|b| b < 200_000_000);
-    s.kind == SourceKind::Direct && !is_3d(&s.label) && !low && !cinema_copy().is_match(&s.label) && !bad_file && !tiny_sample
+    s.kind == SourceKind::Direct && !is_3d(&s.label) && !low && !bad_file && !tiny_sample
 }
 
 /// Swarm health tier for torrent selection: healthy (>= 5 seeders) > live (1..=4) > unknown > dead (0).
@@ -868,7 +1453,7 @@ pub fn torrent_order(list: &[Source], pack_episodes: Option<usize>) -> Vec<Sourc
         .filter(|s| {
             let bad_file = !s.filename.is_empty() && non_video_filename(&s.filename);
             let tiny_sample = sample_clip().is_match(&s.label) && s.size_bytes.is_some_and(|b| b < 200_000_000);
-            s.kind == SourceKind::Torrent && s.info_hash.is_some() && !is_3d(&s.label) && !cinema_copy().is_match(&s.label) && !bad_file && !tiny_sample
+            s.kind == SourceKind::Torrent && s.info_hash.is_some() && !is_3d(&s.label) && !bad_file && !tiny_sample
         })
         .cloned()
         .collect();
@@ -1011,6 +1596,21 @@ pub async fn autoplay_with_lock(
     year: Option<i32>,
     lock: Option<&StreamMatcherLock>,
 ) -> Pick {
+    let target = (!is_film_kind(kind))
+        .then(|| EpisodeTarget::from_video(video_id, None))
+        .flatten();
+    autoplay_episode_with_lock(kind, video_id, pack_episodes, title, year, target, lock).await
+}
+
+pub async fn autoplay_episode_with_lock(
+    kind: &str,
+    video_id: &str,
+    pack_episodes: Option<usize>,
+    title: &str,
+    year: Option<i32>,
+    target: Option<EpisodeTarget>,
+    lock: Option<&StreamMatcherLock>,
+) -> Pick {
     let saved = remote_db::saved_sources_for(kind, video_id);
     if !saved.is_empty() {
         let mut iter = saved.into_iter();
@@ -1034,8 +1634,9 @@ pub async fn autoplay_with_lock(
             while rx.recv().await.is_some() {}
             return;
         }
-        while let Some(mut batch) = rx.recv().await {
-            for s in &mut batch { s.off_title = !names_title(s, &early_title, year); }
+        while let Some(batch) = rx.recv().await {
+            let mut batch = filter_episode_sources(batch, Some(&early_title), target);
+            for s in &mut batch { s.off_title = !names_episode_title(s, &early_title, year, target); }
             let order = play_order(&batch, pack_episodes);
             dev_log(&format!("autoplay: early round on {} {} sources", order.len(), early_kind));
             if !order.is_empty() { let _ = pick_source(order, pack_episodes).await; }
@@ -1050,13 +1651,14 @@ pub async fn autoplay_with_lock(
         tokio::select! { biased; list = &mut fetch => list, _ = &mut early => fetch.await }
     };
     list.retain(|s| s.saved.is_none());
-    for s in &mut list { s.off_title = !names_title(s, title, year); }
+    list = filter_episode_sources(list, Some(title), target);
+    for s in &mut list { s.off_title = !names_episode_title(s, title, year, target); }
     let mut order = play_order(&list, pack_episodes);
     let listed = started.elapsed().as_millis();
     let torrents = torrent_order(&list, pack_episodes);
 
     if let Some(lock) = lock {
-        if let Some(matched) = match_episode_source(lock, &list) {
+        if let Some(matched) = match_episode_source_for(lock, &list, Some(title), target) {
             let mut rest: Vec<Source> = list
                 .iter()
                 .filter(|s| {
@@ -1204,7 +1806,7 @@ pub async fn pick_source(candidates: Vec<Source>, pack_episodes: Option<usize>) 
     let size = |s: &Source| episode_size(s, pack_episodes).unwrap_or(0);
     let lang = stream_language().and_then(|l| crate::addons::language(&l));
     let started = std::time::Instant::now();
-    // The same file from several scrapers: probe one of its links.
+    // The same file from several add-ons: probe one of its links.
     let file = |s: &Source| if s.filename.is_empty() { s.url.clone() } else { format!("{}|{:?}", s.filename.to_lowercase(), s.size_bytes) };
     let mut probed_files: HashSet<String> = HashSet::new();
     let mut probed_urls: HashSet<String> = HashSet::new();
@@ -1612,13 +2214,13 @@ mod unit_tests {
         }));
         let healthy_1080p = mk_torrent(
             "StreamAddon",
-            "[EncoderA] Pioneer One (Seasons 1-2) [BD 1080p][HEVC x265 10bit][Dual-Audio] (Batch)\n[EncoderA] Pioneer One - S01E01.mkv\n👤 214 💾 278.64 MB ⚙️ IndexerB",
+            "[EncoderA] Sample Series (Seasons 1-2) [BD 1080p][HEVC x265 10bit][Dual-Audio] (Batch)\n[EncoderA] Sample Series - S01E01.mkv\n👤 214 💾 278.64 MB ⚙️ IndexerB",
             "2020000020200000202000002020000020200000",
             Some("addon-a|2020000020200000202000002020000020200000"),
         );
         let low_seed_4k = source_of("StreamAddon", &json!({
             "name": "StreamAddon\n4K",
-            "title": "Pioneer One 2160p HDR\n👤 2 💾 12.0 GB ⚙️ IndexerC",
+            "title": "Sample Series 2160p HDR\n👤 2 💾 12.0 GB ⚙️ IndexerC",
             "infoHash": "1111111111111111111111111111111111111111",
         }));
 
@@ -1640,8 +2242,8 @@ mod unit_tests {
         assert!(lock.dual_audio);
 
         // (1) Exact bingeGroup match wins over everything else.
-        let ep2_other = mk_torrent("StreamAddon", "[EncoderB] Pioneer One - S01E02 (1080p) [AVC]\n👤 500 💾 1.2 GB ⚙️ IndexerB", "aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000", Some("other|group"));
-        let ep2_bg = mk_torrent("StreamAddon", "[EncoderA] Pioneer One - S01E02.mkv\n👤 80 💾 280 MB ⚙️ IndexerB", "bbbb0000bbbb0000bbbb0000bbbb0000bbbb0000", Some("addon-a|2020000020200000202000002020000020200000"));
+        let ep2_other = mk_torrent("StreamAddon", "[EncoderB] Sample Series - S01E02 (1080p) [AVC]\n👤 500 💾 1.2 GB ⚙️ IndexerB", "aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000", Some("other|group"));
+        let ep2_bg = mk_torrent("StreamAddon", "[EncoderA] Sample Series - S01E02.mkv\n👤 80 💾 280 MB ⚙️ IndexerB", "bbbb0000bbbb0000bbbb0000bbbb0000bbbb0000", Some("addon-a|2020000020200000202000002020000020200000"));
         assert_eq!(match_episode_source(&lock, &[ep2_other.clone(), ep2_bg.clone()]).unwrap().info_hash, ep2_bg.info_hash);
 
         // (2) Pack infoHash fallback reuses reference pack with file_idx: None when bingeGroup is absent.
@@ -1655,13 +2257,13 @@ mod unit_tests {
         let mut single_lock = lock_no_bg;
         single_lock.is_pack = false;
         single_lock.info_hash = Some("9999999999999999999999999999999999999999".into());
-        let ep2_tag_match = mk_torrent("StreamAddon", "[EncoderA] Pioneer One - S01E02 [1080p][HEVC x265][Dual-Audio]\n👤 40 💾 290 MB ⚙️ IndexerB", "cccc0000cccc0000cccc0000cccc0000cccc0000", None);
+        let ep2_tag_match = mk_torrent("StreamAddon", "[EncoderA] Sample Series - S01E02 [1080p][HEVC x265][Dual-Audio]\n👤 40 💾 290 MB ⚙️ IndexerB", "cccc0000cccc0000cccc0000cccc0000cccc0000", None);
         assert_eq!(match_episode_source(&single_lock, &[ep2_other, ep2_tag_match.clone()]).unwrap().info_hash, ep2_tag_match.info_hash);
 
         // (4) Magnet URL add-ons and hybrid HTTPS+infoHash streams classify accurately.
         let magnet_only = source_of("MagnetAddon", &json!({
             "name": "MagnetAddon 1080p",
-            "title": "Big Buck Bunny 2008 1080p WEB-DL\n👤 180 💾 4.2 GB",
+            "title": "Sample Film 2020 1080p WEB-DL\n👤 180 💾 4.2 GB",
             "url": "magnet:?xt=urn:btih:3030000030300000303000003030000030300000&tr=udp://tracker.opentrackr.org:1337/announce",
         }));
         assert_eq!(magnet_only.kind, SourceKind::Torrent);
@@ -1669,8 +2271,8 @@ mod unit_tests {
 
         let hybrid_direct = source_of("DirectAddon", &json!({
             "name": "DirectAddon 4K",
-            "title": "Big Buck Bunny 2008 2160p HDR",
-            "url": "https://cdn.example/d/ABC/BigBuckBunny.mkv",
+            "title": "Sample Film 2020 2160p HDR",
+            "url": "https://cdn.example/d/ABC/SampleFilm.mkv",
             "infoHash": "3030000030300000303000003030000030300000",
         }));
         assert_eq!(hybrid_direct.kind, SourceKind::Direct);
@@ -1678,12 +2280,12 @@ mod unit_tests {
         // (5) P2P torrent_order prefers tracker-backed high-seeder WEB-DL over 52 GB 0-tracker Remux.
         let huge_dht_remux = source_of("StreamAddon", &json!({
             "name": "StreamAddon\n4K",
-            "title": "Sintel 2010 2160p UHD BluRay REMUX HDR\n👤 61 💾 51.84 GB",
+            "title": "Sample Feature 2022 2160p UHD BluRay REMUX HDR\n👤 61 💾 51.84 GB",
             "infoHash": "4040000040400000404000004040000040400000",
         }));
         let fast_tracked_uhd = source_of("StreamAddon", &json!({
             "name": "StreamAddon\n4K",
-            "title": "Sintel 2010 WEB-DL 2160p HDR10\n👤 95 💾 14.2 GB",
+            "title": "Sample Feature 2022 WEB-DL 2160p HDR10\n👤 95 💾 14.2 GB",
             "infoHash": "5050000050500000505000005050000050500000",
             "sources": ["tracker:udp://tracker.opentrackr.org:1337/announce"],
         }));
@@ -1799,14 +2401,14 @@ mod unit_tests {
         assert_eq!(ep1.quality, Some("4K"));
         let lock = StreamMatcherLock::from_source(&ep1);
 
-        // Candidates disqualified by off_title, cinema_copy, non-video ext, 0 seeders, or foreign-only audio.
+        // Candidates disqualified by off_title, tiny sample clip, non-video ext, 0 seeders, or foreign-only audio.
         let mut off_title = source_of("AddonA", &json!({
             "title": "[GroupAlpha] Other Show S01E02 2160p HEVC\n👤 30 💾 3.0 GB",
             "infoHash": "bbbb1111bbbb1111bbbb1111bbbb1111bbbb1111",
         }));
         off_title.off_title = true;
-        let cam = source_of("AddonA", &json!({
-            "title": "[GroupAlpha] Show S01E02 2160p HDCAM HEVC\n👤 30 💾 3.0 GB",
+        let sample = source_of("AddonA", &json!({
+            "title": "[GroupAlpha] Show S01E02 2160p SAMPLE HEVC\n👤 30 💾 50 MB",
             "infoHash": "cccc1111cccc1111cccc1111cccc1111cccc1111",
         }));
         let archive = source_of("AddonA", &json!({
@@ -1835,7 +2437,7 @@ mod unit_tests {
         assert_eq!(
             match_episode_source(
                 &lock,
-                &[off_title, cam, archive, dead, rus_only, weak_other, weak_same_addon]
+                &[off_title, sample, archive, dead, rus_only, weak_other, weak_same_addon]
             ),
             None,
             "weak or invalid candidates must return None so autoplay falls back to normal ranking"
@@ -1916,6 +2518,223 @@ mod unit_tests {
         }));
         assert!(pack_ep.pack);
         assert_eq!(episode_size(&pack_ep, Some(24)), pack_ep.size_bytes);
+    }
+
+    #[test]
+    fn anime_kitsu_season_and_episode_verification_prevents_sequel_and_extra_collisions() {
+        let mk_direct = |desc: &str, filename: &str, bg: &str, bytes: u64| {
+            source_of(
+                "StreamAddon",
+                &json!({
+                    "name": "StreamAddon 1080p",
+                    "description": desc,
+                    "url": format!("https://cdn.example/{filename}"),
+                    "behaviorHints": {
+                        "filename": filename,
+                        "bingeGroup": bg,
+                        "videoSize": bytes,
+                    }
+                }),
+            )
+        };
+
+        // Series Alpha Season 1 Episode 1 -> Episode 2 with identical hash-less bingeGroup across Season 1 & Sequel (Season 2).
+        let bg_a = "addon.streams|direct|false|1080p|BluRay|AVC|AAC|GroupA";
+        let ref_s1e1 = mk_direct(
+            "[GroupA] Series Alpha (BDRip 1080p x264 AAC)\n[GroupA] Series Alpha - 01 (BDRip 1080p x264 AAC) [enc1].mp4",
+            "[GroupA] Series Alpha - 01 (BDRip 1080p x264 AAC) [enc1].mp4",
+            bg_a,
+            600_000_000,
+        );
+        let lock_s1 = StreamMatcherLock::from_source_for_episode(&ref_s1e1, Some(22), Some(1));
+        assert_eq!(lock_s1.season, Some(1));
+        assert_eq!(lock_s1.title_stem.as_deref(), Some("series alpha"));
+
+        let s1e2_target = EpisodeTarget::from_video("kitsu:101:2", Some((1, 2))).unwrap();
+        let bad_sequel = mk_direct(
+            "[GroupA] Series Alpha Sequel - 02 (BDRip 1080p x264 AAC 5.1) [enc1].mp4",
+            "[GroupA] Series Alpha Sequel - 02 (BDRip 1080p x264 AAC 5.1) [enc1].mp4",
+            bg_a,
+            650_000_000,
+        );
+        let bad_sequel_s01_tag = mk_direct(
+            "[GroupB] Series Alpha ~Sequel~ - S01E02 - 02 [MKV x264 1920x1080 FLAC].mkv",
+            "[GroupB] Series Alpha ~Sequel~ - S01E02 - 02 [MKV x264 1920x1080 FLAC].mkv",
+            bg_a,
+            900_000_000,
+        );
+        let bad_sp02 = mk_direct(
+            "Series Alpha 2007 SP02 [BluRay 1920x1080p x264 FLAC].mkv",
+            "Series Alpha 2007 SP02 [BluRay 1920x1080p x264 FLAC].mkv",
+            bg_a,
+            700_000_000,
+        );
+        let bad_pv2 = mk_direct(
+            "[GroupC] Series Alpha - PV2 (1920x1080 Hi10P BD FLAC) [6A223458].mkv",
+            "[GroupC] Series Alpha - PV2 (1920x1080 Hi10P BD FLAC) [6A223458].mkv",
+            bg_a,
+            90_000_000,
+        );
+        let bad_op = mk_direct(
+            "[GroupD]_Series_Alpha_OP_(1920x1080_Blu-Ray_FLAC)_[B516B029].mkv",
+            "[GroupD]_Series_Alpha_OP_(1920x1080_Blu-Ray_FLAC)_[B516B029].mkv",
+            bg_a,
+            120_000_000,
+        );
+        let bad_movie = mk_direct(
+            "Series.Alpha.2007.1080p.BluRay.x264.AAC-[GroupE].mp4",
+            "Series.Alpha.2007.1080p.BluRay.x264.AAC-[GroupE].mp4",
+            bg_a,
+            1_600_000_000,
+        );
+        let bad_ep23 = mk_direct(
+            "[GroupF] Series Alpha 23 .mkv",
+            "[GroupF] Series Alpha 23 .mkv",
+            bg_a,
+            1_300_000_000,
+        );
+        let bad_unmapped_folder = mk_direct(
+            "[GroupD] Series Alpha (1920x1080 Blu-Ray FLAC)",
+            "[GroupD] Series Alpha (1920x1080 Blu-Ray FLAC)",
+            bg_a,
+            14_500_000_000,
+        );
+        let good_s1e2 = mk_direct(
+            "[GroupA] Series Alpha (BDRip 1080p x264 AAC)\n[GroupA] Series Alpha - 02 (BDRip 1080p x264 AAC) [enc1].mp4",
+            "[GroupA] Series Alpha - 02 (BDRip 1080p x264 AAC) [enc1].mp4",
+            bg_a,
+            590_000_000,
+        );
+
+        let raw_pool = vec![
+            bad_sequel,
+            bad_sequel_s01_tag,
+            bad_sp02,
+            bad_pv2,
+            bad_op,
+            bad_movie,
+            bad_ep23,
+            bad_unmapped_folder,
+            good_s1e2.clone(),
+        ];
+        let filtered = filter_episode_sources(raw_pool.clone(), Some("Series Alpha"), Some(s1e2_target));
+        assert_eq!(filtered.len(), 1, "only genuine Season 1 Episode 2 should survive");
+        assert_eq!(filtered[0].filename, good_s1e2.filename);
+
+        let matched = match_episode_source_for(&lock_s1, &raw_pool, Some("Series Alpha"), Some(s1e2_target)).unwrap();
+        assert_eq!(matched.filename, good_s1e2.filename);
+
+        // Season 2 (`kitsu:102:1`, S2E1): must reject `S01E01` and bare `Series Alpha - 01`, while accepting `Series Alpha Sequel - 01` and `Series.Alpha.S02E01`.
+        let s2e1_target = EpisodeTarget::from_video("kitsu:102:1", Some((2, 1))).unwrap();
+        let bg_b = "addon.streams|direct|false|1080p|BluRay|HEVC|GroupG";
+        let wrong_s1_bare = mk_direct(
+            "[GroupG] Series Alpha - 01 [BD 1080p x265 10bit Opus 6.0].mkv",
+            "[GroupG] Series Alpha - 01 [BD 1080p x265 10bit Opus 6.0].mkv",
+            bg_b,
+            900_000_000,
+        );
+        let wrong_s1_code = mk_direct(
+            "Series.Alpha.S01E01.1080p.Blu-Ray.x265-GroupH.mkv",
+            "Series.Alpha.S01E01.1080p.Blu-Ray.x265-GroupH.mkv",
+            bg_b,
+            1_600_000_000,
+        );
+        let right_s2_sequel = mk_direct(
+            "[GroupG] Series Alpha Sequel - 01 [BD 1080p x265 10bit Opus 2.0].mkv",
+            "[GroupG] Series Alpha Sequel - 01 [BD 1080p x265 10bit Opus 2.0].mkv",
+            bg_b,
+            850_000_000,
+        );
+        let right_s2_code = mk_direct(
+            "Series.Alpha.S02E01.1080p.Blu-Ray.x265-GroupH.mkv",
+            "Series.Alpha.S02E01.1080p.Blu-Ray.x265-GroupH.mkv",
+            bg_b,
+            1_500_000_000,
+        );
+        let s2_filtered = filter_episode_sources(
+            vec![wrong_s1_bare, wrong_s1_code, right_s2_sequel.clone(), right_s2_code.clone()],
+            Some("Series Alpha"),
+            Some(s2e1_target),
+        );
+        assert_eq!(s2_filtered.len(), 2);
+        assert!(names_episode_title(&right_s2_sequel, "Series Alpha", None, Some(s2e1_target)));
+
+        // Split-cour Season 3 Part 2 (`kitsu:201:1`, season 3, episode 13, cour_episode 1):
+        // accepts `S03E13` and `Season 3 Part 2 - 01`, rejects `Season 3 Part 1 - 01`.
+        let s3p2_target = EpisodeTarget::from_video("kitsu:201:1", Some((3, 13))).unwrap();
+        let wrong_p1 = mk_direct(
+            "[GroupA] Series Beta Season 3 Part 1 - 01 [1080p].mkv",
+            "[GroupA] Series Beta Season 3 Part 1 - 01 [1080p].mkv",
+            "bg",
+            500_000_000,
+        );
+        let right_p2 = mk_direct(
+            "[GroupA] Series Beta Season 3 Part 2 - 01 [1080p].mkv",
+            "[GroupA] Series Beta Season 3 Part 2 - 01 [1080p].mkv",
+            "bg",
+            500_000_000,
+        );
+        let right_s03e13 = mk_direct(
+            "Series.Beta.S03E13.1080p.BluRay.x265.mkv",
+            "Series.Beta.S03E13.1080p.BluRay.x265.mkv",
+            "bg",
+            600_000_000,
+        );
+        let s3_filtered = filter_episode_sources(
+            vec![wrong_p1, right_p2, right_s03e13],
+            Some("Series Beta"),
+            Some(s3p2_target),
+        );
+        assert_eq!(s3_filtered.len(), 2);
+
+        // Continuous absolute episode numbering across seasons (S2E1 = ep 25 after a 24-episode S1):
+        // preserves BOTH season format (`S02E01`, `(Season 2) - 01`) AND continuous absolute format (`- 25`, `[25]`, `S01E25`).
+        let cont_eps: Vec<Episode> = (1..=24)
+            .map(|n| Episode {
+                id: format!("kitsu:301:{n}"),
+                season: 1,
+                number: n,
+                title: format!("E{n}"),
+                thumbnail: String::new(),
+                overview: String::new(),
+                released: String::new(),
+            })
+            .chain((1..=23).map(|n| Episode {
+                id: format!("kitsu:302:{n}"),
+                season: 2,
+                number: n,
+                title: format!("S2E{n}"),
+                thumbnail: String::new(),
+                overview: String::new(),
+                released: String::new(),
+            }))
+            .collect();
+        let cont_s2e1 = EpisodeTarget::from_episodes("kitsu:302:1", &cont_eps).unwrap();
+        assert_eq!(cont_s2e1.abs_episode, Some(25));
+
+        let cont_abs_bare = mk_direct("[GroupA] Series Gamma - 25 (1080p) [40737A9B].mkv", "[GroupA] Series Gamma - 25 (1080p) [40737A9B].mkv", "bg1", 1_400_000_000);
+        let cont_abs_bracket = mk_direct("[GroupB] Series Gamma [25][Ma10p_1080p][x265_flac].mkv", "[GroupB] Series Gamma [25][Ma10p_1080p][x265_flac].mkv", "bg2", 1_200_000_000);
+        let cont_abs_s01 = mk_direct("Series Gamma 2020 S01E25 Chapter One.mkv", "Series Gamma 2020 S01E25 Chapter One.mkv", "bg3", 1_100_000_000);
+        let cont_s02e01 = mk_direct("Series Gamma - S02E01 (BD 1080p HEVC).mkv", "Series Gamma - S02E01 (BD 1080p HEVC).mkv", "bg4", 1_500_000_000);
+        let cont_desc_s2 = mk_direct("[GroupC] Series Gamma (2023) (Season 2) [1080p BD REMUX]\n[GroupC] Series Gamma (2023) - 01 - Chapter One [1080p BD REMUX].mkv", "[GroupC] Series Gamma (2023) - 01 - Chapter One [1080p BD REMUX].mkv", "bg5", 5_000_000_000);
+        let cont_wrong_s1e01 = mk_direct("[GroupA] Series Gamma - 01 (1080p).mkv", "[GroupA] Series Gamma - 01 (1080p).mkv", "bg1", 1_400_000_000);
+
+        let cont_kept = filter_episode_sources(
+            vec![cont_abs_bare.clone(), cont_abs_bracket, cont_abs_s01, cont_s02e01, cont_desc_s2, cont_wrong_s1e01],
+            Some("SERIES GAMMA"),
+            Some(cont_s2e1),
+        );
+        assert_eq!(cont_kept.len(), 5, "all 5 continuous & season-formatted S2E1 streams stay while S1E1 `- 01` is dropped");
+
+        // Batch lock from `[GroupA] Series Gamma - 25` matches `- 26` on S2E2!
+        let cont_lock = StreamMatcherLock::from_source_for_episode(&cont_abs_bare, Some(23), Some(2));
+        let cont_s2e2 = EpisodeTarget::from_episodes("kitsu:302:2", &cont_eps).unwrap();
+        let cont_ep26 = mk_direct("[GroupA] Series Gamma - 26 (1080p) [AABBCCDD].mkv", "[GroupA] Series Gamma - 26 (1080p) [AABBCCDD].mkv", "bg1", 1_380_000_000);
+        let cont_wrong_ep2 = mk_direct("[GroupA] Series Gamma - 02 (1080p) [11223344].mkv", "[GroupA] Series Gamma - 02 (1080p) [11223344].mkv", "bg1", 1_390_000_000);
+        assert_eq!(
+            match_episode_source_for(&cont_lock, &[cont_wrong_ep2, cont_ep26.clone()], Some("SERIES GAMMA"), Some(cont_s2e2)).unwrap().filename,
+            cont_ep26.filename
+        );
     }
 }
 

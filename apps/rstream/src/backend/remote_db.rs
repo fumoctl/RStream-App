@@ -55,7 +55,7 @@ fn db_path() -> PathBuf {
     db_root_dir().join("downloads.sqlite")
 }
 
-/// Extract a validated IMDb ID (`"tt"` + ASCII digits) from `raw_id` (`"tt0903747"` or `"tt0903747:1:1"`)
+/// Extract a validated IMDb ID (`"tt"` + ASCII digits) from `raw_id` (`"tt0000001"` or `"tt0000001:1:1"`)
 /// or `raw_meta` (`"imdb_id"` / `"imdbId"`).
 pub fn extract_imdb_id(raw_id: &str, raw_meta: &Value) -> Option<String> {
     let valid = |cand: &str| -> Option<String> {
@@ -213,15 +213,27 @@ pub fn alpha_bucket(title: &str) -> &'static str {
 }
 
 fn parse_season_episode(video_id: &str, title: &str, hint: &str) -> (Option<u32>, Option<u32>) {
+    static RE_SE: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_EP: OnceLock<regex::Regex> = OnceLock::new();
+    let re_se = RE_SE.get_or_init(|| regex::Regex::new(r"(?i)\bS(\d{1,2})\s*E(\d{1,3})\b").unwrap());
+    let re_ep = RE_EP.get_or_init(|| regex::Regex::new(r"(?i)\bE(?:p(?:isode)?)?\s*(\d{1,3})\b").unwrap());
+
     let parts: Vec<&str> = video_id.split(':').collect();
     if parts.len() >= 3 {
         let ep = parts.last().and_then(|x| x.parse::<u32>().ok());
-        // `kitsu:1264:5` -> 3 parts where middle is the Kitsu anime ID, not season!
+        // `kitsu:100:5` -> 3 parts where middle is the anime ID, not season; recover season from title/hint when present.
         if parts.len() == 3
-            && (parts[0].eq_ignore_ascii_case("kitsu")
-                || parts[0].eq_ignore_ascii_case("mal")
-                || parts[0].eq_ignore_ascii_case("anilist"))
+            && ["kitsu", "mal", "anilist", "anidb"]
+                .iter()
+                .any(|p| parts[0].eq_ignore_ascii_case(p))
         {
+            for hay in [title, hint] {
+                if let Some(c) = re_se.captures(hay) {
+                    let se = c.get(1).and_then(|m| m.as_str().parse().ok());
+                    let se_ep = c.get(2).and_then(|m| m.as_str().parse().ok());
+                    return (se, se_ep.or(ep));
+                }
+            }
             return (None, ep);
         }
         let se = parts.get(parts.len() - 2).and_then(|x| x.parse::<u32>().ok());
@@ -229,10 +241,6 @@ fn parse_season_episode(video_id: &str, title: &str, hint: &str) -> (Option<u32>
             return (se, ep);
         }
     }
-    static RE_SE: OnceLock<regex::Regex> = OnceLock::new();
-    static RE_EP: OnceLock<regex::Regex> = OnceLock::new();
-    let re_se = RE_SE.get_or_init(|| regex::Regex::new(r"(?i)\bS(\d{1,2})\s*E(\d{1,3})\b").unwrap());
-    let re_ep = RE_EP.get_or_init(|| regex::Regex::new(r"(?i)\bE(?:p(?:isode)?)?\s*(\d{1,3})\b").unwrap());
     for hay in [hint, title] {
         if let Some(c) = re_se.captures(hay) {
             return (c.get(1).and_then(|m| m.as_str().parse().ok()), c.get(2).and_then(|m| m.as_str().parse().ok()));
@@ -260,8 +268,8 @@ fn clean_ext(hint: &str) -> &'static str {
 }
 
 /// Human-readable Jellyfin/Plex-compatible remote path:
-/// - Movies: `RStream/Movies/B/Big Buck Bunny (2008)/Big Buck Bunny (2008).mkv`
-/// - Series: `RStream/Series/P/Pioneer One (2010)/Season 01/Pioneer One - S01E01.mkv`
+/// - Movies: `RStream/Movies/S/Sample Film (2020)/Sample Film (2020).mkv`
+/// - Series: `RStream/Series/S/Sample Series (2021)/Season 01/Sample Series - S01E01.mkv`
 pub fn human_remote_object_path(media: &Media, video_id: &str, title: &str, hint: &str) -> String {
     let bucket = alpha_bucket(&media.name);
     let show_clean = sanitize_path_piece(&media.name);
@@ -272,7 +280,7 @@ pub fn human_remote_object_path(media: &Media, video_id: &str, title: &str, hint
     let ext = clean_ext(hint);
     let canon_mid = canonical_media_id(media);
     let canon_vid = canonical_video_id(&media.id, &canon_mid, video_id);
-    if media.kind == "movie" || canon_vid == canon_mid {
+    if is_film_kind(&media.kind) || canon_vid == canon_mid {
         return format!("RStream/Movies/{bucket}/{folder}/{folder}.{ext}");
     }
     match parse_season_episode(&canon_vid, title, hint) {
@@ -1069,7 +1077,7 @@ fn queue_scoped_profile_op(
 }
 
 pub fn save_binge_lock(media: &Media, lock: &StreamMatcherLock) {
-    if media.kind == "movie" {
+    if is_film_kind(&media.kind) {
         return;
     }
     let Ok(conn) = open_db() else { return };
@@ -1096,7 +1104,7 @@ pub fn save_binge_lock(media: &Media, lock: &StreamMatcherLock) {
 }
 
 pub fn load_binge_lock(media: &Media) -> Option<StreamMatcherLock> {
-    if media.kind == "movie" {
+    if is_film_kind(&media.kind) {
         return None;
     }
     let conn = open_db().ok()?;

@@ -565,11 +565,34 @@ fn launch_play_request(
     });
 }
 
+fn episode_target_for(
+    media: &backend::Media,
+    video_id: &str,
+    episodes: &[backend::Episode],
+) -> Option<backend::EpisodeTarget> {
+    if backend::is_film_kind(&media.kind) {
+        return None;
+    }
+    if !episodes.is_empty() {
+        if let Some(t) = backend::EpisodeTarget::from_episodes(video_id, episodes) {
+            return Some(t);
+        }
+    }
+    if let Some(cached) = backend::cached_title_meta(media) {
+        if let Some(t) = backend::EpisodeTarget::from_episodes(video_id, &cached.episodes) {
+            return Some(t);
+        }
+    }
+    backend::EpisodeTarget::from_video(video_id, None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_source_chain(
     ticket: u64,
     media: backend::Media,
     video_id: String,
+    ep_label: Option<String>,
+    ep_target: Option<backend::EpisodeTarget>,
     full_title: String,
     src: backend::Source,
     pack: Option<usize>,
@@ -592,8 +615,13 @@ fn start_source_chain(
         return;
     }
 
-    let next_lock = if media.kind != "movie" {
-        let lock = backend::StreamMatcherLock::from_source(&src);
+    let is_film = backend::is_film_kind(&media.kind);
+    let next_lock = if !is_film {
+        let lock = backend::StreamMatcherLock::from_source_for_episode(
+            &src,
+            pack,
+            ep_target.and_then(|t| t.season),
+        );
         backend::save_binge_lock(&media, &lock);
         Some(lock)
     } else {
@@ -602,7 +630,7 @@ fn start_source_chain(
 
     let resume = at_ms.unwrap_or_else(|| {
         if backend::in_progress(&media)
-            && (media.last_video_id.as_deref() == Some(video_id.as_str()) || media.kind == "movie")
+            && (media.last_video_id.as_deref() == Some(video_id.as_str()) || is_film)
         {
             media.position_ms
         } else {
@@ -612,7 +640,7 @@ fn start_source_chain(
 
     let sub_parts: Vec<String> = [
         (video_id != media.id)
-            .then(|| backend::episode_label(&video_id))
+            .then(|| ep_label.clone().or_else(|| backend::episode_label(&video_id)))
             .flatten(),
         src.quality.map(str::to_owned),
         src.hdr.map(str::to_owned),
@@ -625,9 +653,10 @@ fn start_source_chain(
     let next_video = next.as_ref().map(|(id, _)| (media.kind.clone(), id.clone()));
     let language_check = checks > 0 && !rest.is_empty();
 
-    let (m_fb, v_fb, t_fb, n_fb, r_fb) = (
+    let (m_fb, v_fb, el_fb, t_fb, n_fb, r_fb) = (
         media.clone(),
         video_id.clone(),
+        ep_label.clone(),
         full_title.clone(),
         next.clone(),
         rest.clone(),
@@ -644,6 +673,7 @@ fn start_source_chain(
         pool.extend(other_direct);
         let m2 = m_fb.clone();
         let v2 = v_fb.clone();
+        let el2 = el_fb.clone();
         let t2 = t_fb.clone();
         let n2 = n_fb.clone();
         let tk = bump_ticket();
@@ -662,6 +692,8 @@ fn start_source_chain(
                     tk,
                     m2,
                     v2,
+                    el2,
+                    ep_target,
                     t2,
                     chosen,
                     pack,
@@ -753,6 +785,8 @@ fn start_source_chain(
                             ticket,
                             m_saved,
                             video_id,
+                            ep_label,
+                            ep_target,
                             full_title,
                             nxt,
                             pack,
@@ -803,7 +837,13 @@ fn start_source_chain(
         let hdr = src.hdr.map(str::to_owned);
         let quality = src.quality.map(str::to_owned);
         let record_video = (video_id != media.id).then(|| video_id.clone());
-        let ep_hint = record_video.clone();
+        let ep_hint = ep_target
+            .and_then(|t| {
+                t.season
+                    .map(|s| backend::episode_code_hint_with_abs(s as i64, t.episode as i64, t.abs_episode))
+            })
+            .filter(|h| !h.is_empty())
+            .or_else(|| record_video.clone());
         let m_tor = media.clone();
 
         backend::spawn_bg(async move {
@@ -847,6 +887,8 @@ fn start_source_chain(
                             ticket,
                             m_tor,
                             video_id,
+                            ep_label,
+                            ep_target,
                             full_title,
                             nxt,
                             pack,
@@ -914,7 +956,8 @@ fn spawn_play_next_with_lock(
     });
 
     backend::spawn_bg(async move {
-        let list = if media.kind == "movie" {
+        let is_film = backend::is_film_kind(&media.kind);
+        let list = if is_film {
             Vec::new()
         } else {
             backend::title_meta(&media)
@@ -927,6 +970,7 @@ fn spawn_play_next_with_lock(
                 .find(|e| e.id == video_id)
                 .map(backend::Episode::label)
         });
+        let ep_target = episode_target_for(&media, &video_id, &list);
         let full_title = resolved_label
             .as_ref()
             .map(|l| format!("{} {l}", media.name))
@@ -937,12 +981,13 @@ fn spawn_play_next_with_lock(
             .find(|e| e.id == video_id)
             .map(|e| list.iter().filter(|x| x.season == e.season).count());
         let active_lock = lock.or_else(|| backend::load_binge_lock(&media));
-        let pick = backend::autoplay_with_lock(
+        let pick = backend::autoplay_episode_with_lock(
             &media.kind,
             &video_id,
             pack,
             &media.name,
-            (media.kind == "movie").then(|| media.first_year()).flatten(),
+            is_film.then(|| media.first_year()).flatten(),
+            ep_target,
             active_lock.as_ref(),
         )
         .await;
@@ -953,7 +998,18 @@ fn spawn_play_next_with_lock(
             Some(best) => {
                 let checks = if pick.audio_known { 0 } else { 3 };
                 start_source_chain(
-                    ticket, media, video_id, full_title, best, pack, after, pick.rest, None, checks,
+                    ticket,
+                    media,
+                    video_id,
+                    resolved_label,
+                    ep_target,
+                    full_title,
+                    best,
+                    pack,
+                    after,
+                    pick.rest,
+                    None,
+                    checks,
                 );
             }
             None => {
@@ -1098,7 +1154,7 @@ pub async fn last_played_item() -> Result<Option<Value>, String> {
             Some(backend::resume_context(&s.media))
                 .filter(|c| !c.is_empty() && c != "In progress")
                 .unwrap_or_else(|| "Carry on".into())
-        } else if s.media.kind == "movie" {
+        } else if backend::is_film_kind(&s.media.kind) {
             "Watch again".into()
         } else if s.media.video_watched {
             "Next episode".into()
@@ -1278,7 +1334,7 @@ pub async fn title_details(media: backend::Media) -> Result<Value, String> {
         backend::watched_episodes(&media),
         backend::today_rank(&media),
         async {
-            if media.kind != "movie" {
+            if !backend::is_film_kind(&media.kind) {
                 backend::series_status(&media).await
             } else {
                 None
@@ -1290,7 +1346,7 @@ pub async fn title_details(media: backend::Media) -> Result<Value, String> {
     let (meta_ok, meta_err) = match meta_res {
         Ok(m) => {
             // Prefetch Play's next candidate sources quietly in the background.
-            let target_id = if media.kind == "movie" {
+            let target_id = if backend::is_film_kind(&media.kind) {
                 Some(media.id.clone())
             } else {
                 m.episodes
@@ -1322,7 +1378,7 @@ pub async fn title_details(media: backend::Media) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn title_artwork(media: backend::Media) -> Result<Option<backend::Artwork>, String> {
-    let is_series = media.kind != "movie";
+    let is_series = !backend::is_film_kind(&media.kind);
     let (hero, series, wiki) = tokio::join!(
         backend::title_artwork_fast(&media),
         async {
@@ -1475,10 +1531,22 @@ pub async fn library_view() -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn list_sources(media: backend::Media, video_id: String) -> Result<Value, String> {
-    let (list, failed) = backend::sources(&media.kind, &video_id)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+pub async fn list_sources(
+    media: backend::Media,
+    video_id: String,
+    episodes: Option<Vec<backend::Episode>>,
+) -> Result<Value, String> {
+    let is_film = backend::is_film_kind(&media.kind);
+    let ep_list = episodes.unwrap_or_default();
+    let target = episode_target_for(&media, &video_id, &ep_list);
+    let (list, failed) = backend::sources_for(
+        &media.kind,
+        &video_id,
+        (!is_film).then_some(media.name.as_str()),
+        target,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))?;
     let dtos: Vec<SourceDto> = list
         .iter()
         .enumerate()
@@ -1498,7 +1566,14 @@ pub async fn play_auto(
     label: Option<String>,
     episodes: Vec<backend::Episode>,
 ) -> Result<Value, String> {
-    let full_title = label
+    let is_film = backend::is_film_kind(&media.kind);
+    let resolved_label = label.or_else(|| {
+        episodes
+            .iter()
+            .find(|e| e.id == video_id)
+            .map(backend::Episode::label)
+    });
+    let full_title = resolved_label
         .as_ref()
         .map(|l| format!("{} {l}", media.name))
         .unwrap_or_else(|| media.name.clone());
@@ -1510,6 +1585,7 @@ pub async fn play_auto(
         ..Default::default()
     });
 
+    let ep_target = episode_target_for(&media, &video_id, &episodes);
     let pack = episodes
         .iter()
         .find(|e| e.id == video_id)
@@ -1517,12 +1593,13 @@ pub async fn play_auto(
     let next = next_episode_in_list(&episodes, &video_id).map(|e| (e.id.clone(), Some(e.label())));
     let saved_lock = backend::load_binge_lock(&media);
 
-    let pick = backend::autoplay_with_lock(
+    let pick = backend::autoplay_episode_with_lock(
         &media.kind,
         &video_id,
         pack,
         &media.name,
-        (media.kind == "movie").then(|| media.first_year()).flatten(),
+        is_film.then(|| media.first_year()).flatten(),
+        ep_target,
         saved_lock.as_ref(),
     )
     .await;
@@ -1535,7 +1612,18 @@ pub async fn play_auto(
         Some(best) => {
             let checks = if pick.audio_known { 0 } else { 3 };
             start_source_chain(
-                ticket, media, video_id, full_title, best, pack, next, pick.rest, None, checks,
+                ticket,
+                media,
+                video_id,
+                resolved_label,
+                ep_target,
+                full_title,
+                best,
+                pack,
+                next,
+                pick.rest,
+                None,
+                checks,
             );
             Ok(json!({ "started": true }))
         }
@@ -1558,12 +1646,19 @@ pub async fn play_source(
     source_index: usize,
     episodes: Vec<backend::Episode>,
 ) -> Result<(), String> {
+    let ep_target = episode_target_for(&media, &video_id, &episodes);
+    let is_film = backend::is_film_kind(&media.kind);
     let src = match get_cached_source(&media.kind, &video_id, source_index) {
         Some(s) => s,
         None => {
-            let (list, _) = backend::sources(&media.kind, &video_id)
-                .await
-                .map_err(|e| format!("{e:#}"))?;
+            let (list, _) = backend::sources_for(
+                &media.kind,
+                &video_id,
+                (!is_film).then_some(media.name.as_str()),
+                ep_target,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"))?;
             let found = list
                 .get(source_index)
                 .cloned()
@@ -1572,7 +1667,13 @@ pub async fn play_source(
             found
         }
     };
-    let full_title = label
+    let resolved_label = label.or_else(|| {
+        episodes
+            .iter()
+            .find(|e| e.id == video_id)
+            .map(backend::Episode::label)
+    });
+    let full_title = resolved_label
         .as_ref()
         .map(|l| format!("{} {l}", media.name))
         .unwrap_or_else(|| media.name.clone());
@@ -1586,6 +1687,8 @@ pub async fn play_source(
         ticket,
         media,
         video_id,
+        resolved_label,
+        ep_target,
         full_title,
         src,
         pack,
@@ -1599,7 +1702,7 @@ pub async fn play_source(
 
 #[tauri::command]
 pub async fn resume_media(media: backend::Media) -> Result<Value, String> {
-    if media.kind == "movie" {
+    if backend::is_film_kind(&media.kind) {
         let vid = media.id.clone();
         spawn_play_next_with_lock(media, vid, None, None);
         return Ok(json!({ "action": "playing" }));
@@ -1610,15 +1713,28 @@ pub async fn resume_media(media: backend::Media) -> Result<Value, String> {
                 .await
                 .map(|m| m.episodes)
                 .unwrap_or_default();
-            let next_vid = next_episode_in_list(&list, &video)
-                .map(|e| e.id)
-                .unwrap_or(video);
-            let lbl = backend::episode_label(&next_vid);
+            let (next_vid, lbl) = match next_episode_in_list(&list, &video) {
+                Some(ep) => {
+                    let l = ep.label();
+                    (ep.id, Some(l))
+                }
+                None => {
+                    let l = list
+                        .iter()
+                        .find(|e| e.id == video)
+                        .map(backend::Episode::label)
+                        .or_else(|| backend::episode_label(&video));
+                    (video, l)
+                }
+            };
             spawn_play_next_with_lock(media, next_vid, lbl, None);
             Ok(json!({ "action": "playing" }))
         }
         Some(video) => {
-            let lbl = backend::episode_label(&video);
+            let lbl = backend::cached_title_meta(&media)
+                .and_then(|m| m.episodes.into_iter().find(|e| e.id == video))
+                .map(|e| e.label())
+                .or_else(|| backend::episode_label(&video));
             spawn_play_next_with_lock(media, video, lbl, None);
             Ok(json!({ "action": "playing" }))
         }
@@ -1642,7 +1758,7 @@ pub async fn play_offline_entry(entry_id: String) -> Result<(), String> {
 
     let resume = if backend::in_progress(&entry.media)
         && (entry.media.last_video_id.as_deref() == Some(entry.video_id.as_str())
-            || entry.media.kind == "movie")
+            || backend::is_film_kind(&entry.media.kind))
     {
         entry.media.position_ms
     } else {
@@ -1661,7 +1777,7 @@ pub async fn play_offline_entry(entry_id: String) -> Result<(), String> {
         ..Default::default()
     });
 
-    let after = if entry.media.kind == "movie" {
+    let after = if backend::is_film_kind(&entry.media.kind) {
         None
     } else {
         let list = backend::title_meta(&entry.media)
@@ -2162,9 +2278,23 @@ pub async fn download_save_single(
     let src = match get_cached_source(&media.kind, &video_id, source_index) {
         Some(s) => s,
         None => {
-            let (list, _) = backend::sources(&media.kind, &video_id)
-                .await
-                .map_err(|e| format!("{e:#}"))?;
+            let is_film = backend::is_film_kind(&media.kind);
+            let ep_target = (!is_film)
+                .then(|| {
+                    backend::EpisodeTarget::from_video(
+                        &video_id,
+                        episode.as_ref().map(|e| (e.season, e.number)),
+                    )
+                })
+                .flatten();
+            let (list, _) = backend::sources_for(
+                &media.kind,
+                &video_id,
+                (!is_film).then_some(media.name.as_str()),
+                ep_target,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"))?;
             let found = list
                 .get(source_index)
                 .cloned()
@@ -2239,9 +2369,18 @@ pub async fn download_save_batch(
     let src = match get_cached_source(&media.kind, &reference_ep.id, source_index) {
         Some(s) => s,
         None => {
-            let (list, _) = backend::sources(&media.kind, &reference_ep.id)
-                .await
-                .map_err(|e| format!("{e:#}"))?;
+            let ep_target = backend::EpisodeTarget::from_video(
+                &reference_ep.id,
+                Some((reference_ep.season, reference_ep.number)),
+            );
+            let (list, _) = backend::sources_for(
+                &media.kind,
+                &reference_ep.id,
+                Some(media.name.as_str()),
+                ep_target,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"))?;
             let found = list
                 .get(source_index)
                 .cloned()

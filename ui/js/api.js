@@ -77,8 +77,14 @@ export function episodeLabel(ep) {
   if (typeof ep === "string") {
     const parts = ep.split(":");
     if (parts.length >= 3) {
-      const s = parseInt(parts[parts.length - 2], 10);
       const n = parseInt(parts[parts.length - 1], 10);
+      if (
+        parts.length === 3 &&
+        ["kitsu", "mal", "anilist", "anidb"].includes(parts[0].toLowerCase())
+      ) {
+        return !Number.isNaN(n) ? `E${n}` : ep;
+      }
+      const s = parseInt(parts[parts.length - 2], 10);
       if (!Number.isNaN(s) && !Number.isNaN(n)) {
         return s === 0 ? `Extras E${n}` : `S${s} E${n}`;
       }

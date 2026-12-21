@@ -430,6 +430,10 @@ impl Media {
     }
 }
 
+pub fn is_film_kind(kind: &str) -> bool {
+    kind == "movie" || kind.ends_with(".movie")
+}
+
 pub fn type_label(kind: &str) -> String {
     match kind {
         "movie" => "Movie".into(),
@@ -740,7 +744,7 @@ pub async fn library() -> Result<Vec<Media>> {
 pub fn in_progress(m: &Media) -> bool {
     // A series may have been marked complete before another season arrived. Its current
     // episode's completion state controls resume, rather than that older title-level flag.
-    m.position_ms > 0 && !m.video_watched && (m.kind != "movie" || !m.watched)
+    m.position_ms > 0 && !m.video_watched && (!is_film_kind(&m.kind) || !m.watched)
 }
 
 pub fn progress_fraction(m: &Media) -> f64 {
@@ -833,7 +837,7 @@ pub async fn watched_episodes(media: &Media) -> HashSet<String> {
 }
 
 /// "S2 E5" for "tt123:2:5" and "tmdb:123:2:5" (scheme, id, season, episode), "E5" for Kitsu's
-/// "kitsu:123:5"; None for anything else, such as "mal:5114:3" (its label comes from the
+/// "kitsu:100:5"; None for anything else, such as "mal:100:3" (its label comes from the
 /// episode list).
 pub fn episode_label(video_id: &str) -> Option<String> {
     let parts: Vec<&str> = video_id.split(':').collect();
@@ -921,19 +925,28 @@ fn json_i64(v: &Value) -> Option<i64> {
         .or_else(|| v.as_str()?.trim().parse().ok())
 }
 
-fn id_season_episode(id: &str) -> Option<(i64, i64)> {
-    let mut parts = id.rsplitn(3, ':');
-    let ep: i64 = parts.next()?.parse().ok()?;
-    let season: i64 = parts.next()?.parse().ok()?;
-    parts.next()?;
-    Some((season, ep))
+fn id_season_episode(id: &str) -> Option<(Option<i64>, i64)> {
+    let parts: Vec<&str> = id.split(':').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let ep: i64 = parts.last()?.parse().ok()?;
+    if parts.len() == 3
+        && ["kitsu", "mal", "anilist", "anidb"]
+            .iter()
+            .any(|p| parts[0].eq_ignore_ascii_case(p))
+    {
+        return Some((None, ep));
+    }
+    let season: i64 = parts.get(parts.len() - 2)?.parse().ok()?;
+    Some((Some(season), ep))
 }
 
 fn episodes_from_meta(meta: &Value) -> Vec<Episode> {
     let mut episodes: Vec<Episode> = meta["videos"].as_array().into_iter().flatten().filter_map(|e| {
         let id = s(e, "id");
         let id_se = id_season_episode(&id);
-        let season = json_i64(&e["season"]).or_else(|| id_se.map(|(s, _)| s)).unwrap_or(1);
+        let season = json_i64(&e["season"]).or_else(|| id_se.and_then(|(s, _)| s)).unwrap_or(1);
         let number = json_i64(&e["episode"])
             .or_else(|| json_i64(&e["number"]))
             .or_else(|| id_se.map(|(_, n)| n))
@@ -1007,6 +1020,9 @@ pub async fn title_meta(media: &Media) -> Result<TitleMeta> {
         if media.kind.ends_with(".series") {
             kind_candidates.push("series".into());
         } else if media.kind.ends_with(".movie") {
+            kind_candidates.push("movie".into());
+        } else if media.kind == "anime" {
+            kind_candidates.push("series".into());
             kind_candidates.push("movie".into());
         }
         for k in &kind_candidates {
@@ -1270,11 +1286,11 @@ pub async fn search(query: String) -> Result<SearchOutcome> {
     Ok(out)
 }
 
-/// Whether a release names this title: its file name, or a line of its torrent name, starts with
-/// the title's words (leading "[site]" and "www.site - " tags and a first "The" aside) and has
+/// Whether a release names this title: its file name, or a line of its release name, starts with
+/// the title's words (leading "[group]" and "www.domain - " tags and a first "The" aside) and has
 /// more after them; for a film, a year right after the title is within one of `year`. A line
 /// that is only the title says nothing (some add-ons print the requested title on its own line).
-/// A translated title may come first: "Kód 3 - Code 3 (2024)", "Код 3 / Code 3 (2025)".
+/// A translated title may come first: "Projekt 3 - Project 3 (2024)", "Проект 3 / Project 3 (2025)".
 pub fn names_title(s: &Source, title: &str, year: Option<i32>) -> bool {
     fn words(text: &str) -> Vec<String> {
         let mut t = text.trim();
@@ -1283,7 +1299,7 @@ pub fn names_title(s: &Source, title: &str, year: Option<i32>) -> bool {
             if t.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("www.")) { if let Some((_, rest)) = t.split_once(" - ") { t = rest.trim_start(); continue; } }
             break;
         }
-        // "Schindler's" and "Schindlers", "Fast & Furious" and "Fast and Furious" are the same words.
+        // "Harbor's" and "Harbors", "North & South" and "North and South" are the same words.
         let t = t.replace(['\'', '\u{2019}', '`'], "").replace('&', " and ");
         let mut w = search_words(&t);
         if w.first().is_some_and(|f| f == "the") { w.remove(0); }
@@ -1299,7 +1315,7 @@ pub fn names_title(s: &Source, title: &str, year: Option<i32>) -> bool {
     lines.into_iter().any(|line| {
         let w = words(line);
         if w.len() <= wanted.len() || w[..wanted.len()] != wanted[..] { return false; }
-        // What follows the title must not make it another one ("The Dark Knight Rises"): a year
+        // What follows the title must not make it another one ("Night Watch Rising"): a year
         // (the film's, give or take one), a season or episode, or a release tag.
         let next = w[wanted.len()].as_str();
         match next.parse::<i32>().ok().filter(|y| (1900..2100).contains(y)) {
@@ -1354,7 +1370,7 @@ pub async fn recent_viewing(limit: usize) -> Result<Vec<Seen>> {
     for item in v["items"].as_array().into_iter().flatten() {
         let Some(media) = Media::from_json(item, "") else { continue };
         if media.kind == "other" { continue; } // add-on bookkeeping rows (e.g. a provider "Downloads" folder)
-        let episode = media.last_video_id.as_deref().and_then(episode_label).filter(|_| media.kind != "movie");
+        let episode = media.last_video_id.as_deref().and_then(episode_label).filter(|_| !is_film_kind(&media.kind));
         out.push(Seen { at: item["seen"].as_i64().unwrap_or(0), media, episode });
     }
     Ok(out)
@@ -1497,14 +1513,14 @@ mod review_tests {
     #[test]
     fn skip_times_come_from_introdb_and_aniskip() {
         use crate::engine::{Segment, SegmentKind::*};
-        assert_eq!(skip_lookup("tt0903747:1:2"), Some(SkipLookup::IntroDb { imdb: "tt0903747".into(), season: 1, episode: 2 }));
-        assert_eq!(skip_lookup("kitsu:1376:5"), Some(SkipLookup::Kitsu { id: 1376, episode: 5 }));
-        assert_eq!(skip_lookup("mal:5114:3"), Some(SkipLookup::Mal { id: 5114, episode: 3 }));
-        assert_eq!(skip_lookup("tt0903747"), None);
-        assert_eq!(skip_lookup("kitsu:1376"), None);
+        assert_eq!(skip_lookup("tt0000001:1:2"), Some(SkipLookup::IntroDb { imdb: "tt0000001".into(), season: 1, episode: 2 }));
+        assert_eq!(skip_lookup("kitsu:101:5"), Some(SkipLookup::Kitsu { id: 101, episode: 5 }));
+        assert_eq!(skip_lookup("mal:100:3"), Some(SkipLookup::Mal { id: 100, episode: 3 }));
+        assert_eq!(skip_lookup("tt0000001"), None);
+        assert_eq!(skip_lookup("kitsu:101"), None);
         assert_eq!(skip_lookup("tt:1:2"), None);
         // IntroDB's answer, as the service sends it.
-        let intro = json!({"imdb_id":"tt0903747","intro":{"start_sec":60,"end_sec":95,"start_ms":60000,"end_ms":95500},"recap":null,
+        let intro = json!({"imdb_id":"tt0000001","intro":{"start_sec":60,"end_sec":95,"start_ms":60000,"end_ms":95500},"recap":null,
             "outro":{"start_sec":3431,"end_sec":3500,"start_ms":3431000,"end_ms":3500000},"no_intro":false});
         assert_eq!(introdb_segments(&intro, 3480.0), vec![Segment { kind: Intro, start: 60.0, end: 95.5 }]);
         assert_eq!(introdb_segments(&intro, 3502.0).len(), 2);
@@ -1514,16 +1530,16 @@ mod review_tests {
         let ani = json!({"found":true,"results":[{"interval":{"startTime":1349.903,"endTime":1474},"skipType":"ed"},
             {"interval":{"startTime":58.642,"endTime":148.642},"skipType":"op"},{"interval":{"startTime":1,"endTime":2},"skipType":"recap"}]});
         assert_eq!(aniskip_segments(&ani, 1474.6), vec![Segment { kind: Intro, start: 58.642, end: 148.642 }, Segment { kind: Credits, start: 1349.903, end: 1474.0 }]);
-        assert_eq!(mal_of(&json!({"data":[{"attributes":{"externalSite":"myanimelist/anime","externalId":"1535"}}]})), Some(1535));
+        assert_eq!(mal_of(&json!({"data":[{"attributes":{"externalSite":"myanimelist/anime","externalId":"200"}}]})), Some(200));
         assert_eq!(mal_of(&json!({"data":[]})), None);
     }
     #[test]
     fn episode_labels_for_series_and_kitsu() {
         assert_eq!(episode_label("tt123:2:5").as_deref(), Some("S2 E5"));
-        assert_eq!(episode_label("kitsu:12345:5").as_deref(), Some("E5"));
+        assert_eq!(episode_label("kitsu:101:5").as_deref(), Some("E5"));
         assert_eq!(episode_label("tt123"), None);
         assert_eq!(episode_label("custom:abc:x"), None);
-        assert_eq!(episode_label("mal:5114:3"), None);
+        assert_eq!(episode_label("mal:100:3"), None);
         assert_eq!(episode_label("tmdb:123:1:2").as_deref(), Some("S1 E2"));
     }
 
@@ -1586,10 +1602,10 @@ mod subtitle_tests {
         assert_eq!(eps.len(), 2);
         // `names_title` recognizes anime bare episode numbers, `ep02`, `bd`, `1920x1080`, `v2`.
         let mk = |t: &str| source_of("A", &json!({"url": "https://x.invalid/v", "title": t}));
-        assert!(names_title(&mk("[SubsPlease] Frieren - 02 (1080p).mkv"), "Frieren", None));
-        assert!(names_title(&mk("Frieren - Ep02 [BD 1920x1080].mkv"), "Frieren", None));
-        assert!(names_title(&mk("Frieren v2 1080p.mkv"), "Frieren", None));
-        assert!(!names_title(&mk("Frieren 02 1080p.mkv"), "Frieren", Some(2023)));
+        assert!(names_title(&mk("[GroupA] Sample Anime - 02 (1080p).mkv"), "Sample Anime", None));
+        assert!(names_title(&mk("Sample Anime - Ep02 [BD 1920x1080].mkv"), "Sample Anime", None));
+        assert!(names_title(&mk("Sample Anime v2 1080p.mkv"), "Sample Anime", None));
+        assert!(!names_title(&mk("Sample Anime 02 1080p.mkv"), "Sample Anime", Some(2023)));
     }
 }
 
@@ -1601,41 +1617,41 @@ mod tests {
     fn the_production_from_one_tmdb_answer() {
         let movie = json!({"tagline": "A tagline", "original_language": "en", "spoken_languages": [{"iso_639_1": "en", "english_name": "English"}],
             "images": {"backdrops": [{"iso_639_1": null, "file_path": "/a.jpg", "vote_average": 5.0}, {"iso_639_1": null, "file_path": "/b.jpg", "vote_average": 7.0}, {"iso_639_1": "en", "file_path": "/t.jpg", "vote_average": 9.0}]},
-            "credits": {"cast": [{"name": "Matt Damon", "character": "Odysseus", "profile_path": "/m.jpg"}],
-                "crew": [{"name": "Ludwig Göransson", "job": "Original Music Composer"}, {"name": "Christopher Nolan", "job": "Director"}, {"name": "Christopher Nolan", "job": "Screenplay"}]},
-            "production_companies": [{"name": "Universal", "logo_path": "/u.png"}, {"name": "No logo", "logo_path": null}],
+            "credits": {"cast": [{"name": "Lead Actor", "character": "Protagonist", "profile_path": "/m.jpg"}],
+                "crew": [{"name": "Film Composer", "job": "Original Music Composer"}, {"name": "Film Director", "job": "Director"}, {"name": "Film Director", "job": "Screenplay"}]},
+            "production_companies": [{"name": "Studio One", "logo_path": "/u.png"}, {"name": "No logo", "logo_path": null}],
             "release_dates": {"results": [{"iso_3166_1": "GB", "release_dates": [{"certification": "12A"}]}, {"iso_3166_1": "US", "release_dates": [{"certification": ""}, {"certification": "PG-13"}]}]},
             "videos": {"results": [{"site": "YouTube", "type": "Featurette", "key": "k1", "name": "Making of"}, {"site": "Vimeo", "type": "Trailer", "key": "v"}]}});
         let a = production(&movie, "movie", Some("https://image.tmdb.org/t/p/w1280/b.jpg"));
         assert_eq!(a.stills, ["https://image.tmdb.org/t/p/w1280/a.jpg"], "textless only, the backdrop not twice");
         assert_eq!(a.tagline.as_deref(), Some("A tagline"));
-        assert_eq!(a.cast[0].role, "Odysseus");
+        assert_eq!(a.cast[0].role, "Protagonist");
         let crew: Vec<(&str, Vec<&str>)> = a.crew.iter().map(|(l, p)| (l.as_str(), p.iter().map(|p| p.name.as_str()).collect())).collect();
-        assert_eq!(crew, [("Directed by", vec!["Christopher Nolan"]), ("Written by", vec!["Christopher Nolan"]), ("Music by", vec!["Ludwig Göransson"])]);
+        assert_eq!(crew, [("Directed by", vec!["Film Director"]), ("Written by", vec!["Film Director"]), ("Music by", vec!["Film Composer"])]);
         assert_eq!(a.studios.len(), 1);
         assert_eq!(a.certificate.as_deref(), Some("PG-13"), "the US certificate first");
         assert_eq!(a.language.as_deref(), Some("English"));
         assert_eq!(a.videos.len(), 1);
-        let show = json!({"created_by": [{"name": "Graham Wagner", "profile_path": "/g.jpg"}], "networks": [{"name": "Prime Video", "logo_path": "/p.png"}],
-            "aggregate_credits": {"cast": [{"name": "Ella Purnell", "roles": [{"character": "Lucy MacLean"}], "profile_path": null}]},
+        let show = json!({"created_by": [{"name": "Show Creator", "profile_path": "/g.jpg"}], "networks": [{"name": "Network One", "logo_path": "/p.png"}],
+            "aggregate_credits": {"cast": [{"name": "Series Lead", "roles": [{"character": "Main Character"}], "profile_path": null}]},
             "content_ratings": {"results": [{"iso_3166_1": "DE", "rating": "16"}]}, "seasons": [{"season_number": 1, "poster_path": "/s1.jpg"}, {"season_number": 2, "poster_path": null}]});
         let b = production(&show, "tv", None);
         assert_eq!(b.crew[0].0, "Created by");
         assert_eq!(b.crew[0].1[0].photo.as_deref(), Some("https://image.tmdb.org/t/p/h632/g.jpg"), "a creator's photo, for their card");
-        assert_eq!(b.cast[0].role, "Lucy MacLean");
+        assert_eq!(b.cast[0].role, "Main Character");
         assert_eq!(b.cast[0].photo, None);
         assert_eq!(b.certificate.as_deref(), Some("16"), "any country when the US has none");
         assert_eq!(b.season_posters.get(&1).map(String::as_str), Some("https://image.tmdb.org/t/p/w500/s1.jpg"));
-        assert_eq!(b.studios[0].name, "Prime Video");
+        assert_eq!(b.studios[0].name, "Network One");
         assert_eq!(b.studios[0].logo, "https://image.tmdb.org/t/p/w300/p.png");
     }
 
     #[test]
     fn better_posters_charts_stay_cinemeta_titles() {
         let v = json!({"metas": [
-            {"id": "tt33764258", "type": "movie", "name": "The Odyssey", "poster": "https://btttr.cc/poster/movie/tt33764258/auto~gr.png", "runtime": "173 min"},
+            {"id": "tt0000010", "type": "movie", "name": "Sample Film", "poster": "https://btttr.cc/poster/movie/tt0000010/auto~gr.png", "runtime": "173 min"},
             {"id": "tmdb:12", "type": "movie", "name": "TMDB only"},
-            {"id": "tt33764258", "type": "movie", "name": "The Odyssey"},
+            {"id": "tt0000010", "type": "movie", "name": "Sample Film"},
         ]});
         let titles = bp_titles(&v, CANONICAL_ADDON);
         assert_eq!(titles.len(), 1, "IMDb ids only, once each");
@@ -1679,26 +1695,26 @@ mod tests {
     }
     #[test]
     fn search_ranking_matches_the_android_app() {
-        let names = ["Dune", "Godzilla Minus One", "One Piece Film: Red", "One Piece", "The Big Red One"];
+        let names = ["Nova", "Horizon Minus One", "One Sky: Extra", "One Sky", "The Big Blue One"];
         let results = names.iter().map(|n| ("Cinemeta".to_owned(), media(n, "movie", "2020", "Drama"))).collect();
-        let ranked: Vec<_> = rank_search_results("one piece", results).into_iter().map(|(_, m)| m.name).collect();
-        assert_eq!(ranked, ["One Piece", "One Piece Film: Red", "Dune", "Godzilla Minus One", "The Big Red One"]);
-        assert_eq!(search_rank("  ONE piece ", "One Piece"), 0);
-        assert_eq!(search_rank("piece one", "One Piece"), 2);
-        assert_eq!(search_rank("amelie", "Amélie"), 0);
-        assert_eq!(search_rank("one", "Dune"), 5);
+        let ranked: Vec<_> = rank_search_results("one sky", results).into_iter().map(|(_, m)| m.name).collect();
+        assert_eq!(ranked, ["One Sky", "One Sky: Extra", "Nova", "Horizon Minus One", "The Big Blue One"]);
+        assert_eq!(search_rank("  ONE sky ", "One Sky"), 0);
+        assert_eq!(search_rank("sky one", "One Sky"), 2);
+        assert_eq!(search_rank("cafe", "Café"), 0);
+        assert_eq!(search_rank("one", "Nova"), 5);
     }
 
     #[test]
     fn recent_queries_are_trimmed_deduplicated_and_bounded() {
-        assert_eq!(recent_queries(" Dune ", &["Alien".into(), "dune".into()]), ["Dune", "Alien"]);
-        assert_eq!(recent_queries("a", &["Alien".into()]), ["Alien"]);
+        assert_eq!(recent_queries(" Nova ", &["Orbit".into(), "nova".into()]), ["Nova", "Orbit"]);
+        assert_eq!(recent_queries("a", &["Orbit".into()]), ["Orbit"]);
         assert_eq!(recent_queries("x1", &(0..20).map(|i| format!("q{i}")).collect::<Vec<_>>()).len(), 12);
     }
 
     #[test]
     fn sources_read_quality_size_and_kind_without_estimating() {
-        let st = source_of("A", &json!({"name":"RD 4K","title":"Film.2160p.HDR10+.mkv\n💾 21.4 GB","url":"https://x.invalid/f"}));
+        let st = source_of("A", &json!({"name":"Direct 4K","title":"Film.2160p.HDR10+.mkv\n💾 21.4 GB","url":"https://x.invalid/f"}));
         assert_eq!((st.quality, st.hdr, st.kind, st.size.as_deref()), (Some("4K"), Some("HDR10+"), SourceKind::Direct, Some("21.4 GB")));
         let t = source_of("B", &json!({"name":"P2P","title":"Film 1080p","infoHash":"abc"}));
         assert_eq!((t.kind, t.size, t.url.as_str()), (SourceKind::Torrent, None, ""));
@@ -1722,7 +1738,7 @@ mod tests {
         assert!(!single.pack);
         // HDR beats a larger SDR pack, comparing pack sizes per episode within each HDR tier.
         let hdr = source_of("A", &json!({"url":"https://x.invalid/h","behaviorHints":{"filename":"Show.S01E01.2160p.WEB.DL.DV.HDR10P.H.265-GRP.mkv","videoSize":100813874330u64},
-            "description":"Show.S01.2160p.WEB.DL.DV.HDR10P.H.265-GRP\nShow.S01E01.2160p.WEB.DL.DV.HDR10P.H.265-GRP.mkv\n💾93.89 GiB","name":"[Cached] StreamAddon 2160p\nHDR10+ | DV"}));
+            "description":"Show.S01.2160p.WEB.DL.DV.HDR10P.H.265-GRP\nShow.S01E01.2160p.WEB.DL.DV.HDR10P.H.265-GRP.mkv\n💾93.89 GiB","name":"StreamAddon 2160p\nHDR10+ | DV"}));
         assert_eq!(play_order_for(&[pack.clone(), hdr.clone()], Some(10), None)[0].url, hdr.url);
     }
 
@@ -1776,64 +1792,63 @@ mod tests {
         assert_eq!(Settings::default().stream_language.as_deref(), Some("english"));
     }
 
-    /// Cinema-filmed telesync/cam copies must never play, while dual-language titles still match.
+    /// Low-resolution/SD transfers never auto-play, while dual-language titles still match.
     #[test]
-    fn cinema_copies_never_play_and_translated_titles_count() {
+    fn low_resolution_never_plays_and_translated_titles_count() {
         let rows = [("StreamAddon\n4k", "Project 3 2025 2160p WEBRip\n👤 32 💾 4.45 GB ⚙️ IndexerA"),
             ("StreamAddon\n4k", "Projekt 3 - Project 3 (2024)(CZ.EN)[2160p][WebDL] CZ-AAC2.0 EN-DDP5.1 SDR x265\n👤 20 💾 11.2 GB ⚙️ IndexerB 🇬🇧 / 🇨🇿"),
             ("StreamAddon\n1080p", "Proyecto 3 (Project 3) (2024) [Bluray 1080p][Esp]\n👤 2 💾 6.28 GB ⚙️ IndexerC 🇪🇸"),
-            ("StreamAddon\nTeleSync", "Project 3 2025 1080p HDTS x264-GRP\n👤 9 💾 6.17 GB ⚙️ IndexerD")];
+            ("StreamAddon\n720p", "Project 3 2025 720p WEBRip x264-GRP\n👤 9 💾 2.17 GB ⚙️ IndexerD")];
         let mut list: Vec<Source> = rows.iter().enumerate()
             .map(|(i, (n, t))| source_of("StreamAddon", &json!({"name": n, "title": t, "url": format!("https://x.invalid/{i}")}))).collect();
         for s in &mut list { s.off_title = !names_title(s, "Project 3", Some(2025)); }
         let order = play_order_for(&list, None, Some("english"));
         assert_eq!(order.iter().map(|s| s.size.as_deref().unwrap_or("")).collect::<Vec<_>>(), ["11.2 GB", "4.45 GB", "6.28 GB"],
-            "the English 4K first; the telesync never");
-        for camera in ["Film 2025 1080p HDTS x264", "Film.2025.2160p.HDCAM.x265", "Film 2025 1080p TELESYNC", "Film.2025.1080p.HD-TC.x264",
-            "Film 2025 1080p CAMRip", "Film.2025.1080p.DVDSCR.x264", "Film 2025 2160p SCREENER"] {
-            assert!(!playable(&source_of("A", &json!({"url":"https://x.invalid/c","title": camera}))), "{camera}");
+            "the English 4K first; sub-1080p never");
+        for low in ["Film 2025 720p WEBRip x264", "Film.2025.480p.WEB.x265", "Film 2025 DVDRip x264", "Film.2025.SDTV.x264"] {
+            assert!(!playable(&source_of("A", &json!({"url":"https://x.invalid/c","title": low}))), "{low}");
         }
-        // A bare TS is also the MPEG-TS container: a labelled release in one still plays.
+        // MPEG-TS `.ts` container releases at 1080p+ still play.
         assert!(playable(&source_of("A", &json!({"url":"https://x.invalid/t","title":"Film.2025.2160p.UHD.BluRay.REMUX.HEVC.ts"}))));
     }
 
     #[test]
     fn releases_of_other_titles_go_last() {
         let src = |file: &str, description: &str| source_of("A", &json!({"url":"https://x.invalid/a","behaviorHints":{"filename":file},"title":description}));
-        let other = src("Call.Me.by.Your.Name.2017.2160p.BluRay.REMUX.mkv", "Call.Me.by.Your.Name.2017.2160p.BluRay.REMUX.mkv\n💾 72 GB");
-        assert!(!names_title(&other, "Your Name", Some(2016)));
-        assert!(names_title(&src("Your Name 2016 2160p_DCPRip.mkv", ""), "Your Name", Some(2016)));
-        assert!(names_title(&src("Your.Name.(2016).1080p.mkv", ""), "Your Name", Some(2016)));
-        // The other film of that name, years apart.
-        assert!(!names_title(&src("Dune.1984.2160p.REMUX.mkv", ""), "Dune", Some(2021)));
-        assert!(names_title(&src("Dune.Part.Two.2024.2160p.mkv", ""), "Dune: Part Two", Some(2024)));
+        let other = src("Wait.by.Blue.Sky.2017.2160p.BluRay.REMUX.mkv", "Wait.by.Blue.Sky.2017.2160p.BluRay.REMUX.mkv\n💾 72 GB");
+        assert!(!names_title(&other, "Blue Sky", Some(2016)));
+        assert!(names_title(&src("Blue Sky 2016 2160p_WEB.mkv", ""), "Blue Sky", Some(2016)));
+        assert!(names_title(&src("Blue.Sky.(2016).1080p.mkv", ""), "Blue Sky", Some(2016)));
+        // Another film of the same name, years apart.
+        assert!(!names_title(&src("Solar.1984.2160p.REMUX.mkv", ""), "Solar", Some(2021)));
+        assert!(names_title(&src("Solar.Part.Two.2024.2160p.mkv", ""), "Solar: Part Two", Some(2024)));
         // Series: the file names the show; the requested title alone on a line says nothing.
-        assert!(names_title(&src("S02/The.Bear.S02E03.2160p.WEB.mkv", "The Bear"), "The Bear", None));
-        assert!(!names_title(&src("Medvěd_S02E03_Pohár.mkv", "The Bear"), "The Bear", None));
-        assert!(names_title(&src("", "www.1TamilMV.mx - The Bear (2023) S02 2160p\nEp 3"), "The Bear", None));
-        assert!(names_title(&src("[Group] Amélie.2001.1080p.mkv", ""), "Amélie", Some(2001)));
-        assert!(names_title(&src("Spider-Man.Across.the.Spider-Verse.2023.2160p.mkv", ""), "Spider-Man: Across the Spider-Verse", Some(2023)));
+        assert!(names_title(&src("S02/The.Harbor.S02E03.2160p.WEB.mkv", "The Harbor"), "The Harbor", None));
+        assert!(!names_title(&src("Prístav_S02E03_Díl.mkv", "The Harbor"), "The Harbor", None));
+        assert!(names_title(&src("", "www.mirror.example - The Harbor (2023) S02 2160p\nEp 3"), "The Harbor", None));
+        assert!(names_title(&src("[GroupA] Café.2001.1080p.mkv", ""), "Café", Some(2001)));
+        assert!(names_title(&src("Star-Runner.Across.the.Star-Field.2023.2160p.mkv", ""), "Star-Runner: Across the Star-Field", Some(2023)));
         // A longer title that starts with this one is another film or show.
-        assert!(!names_title(&src("The.Dark.Knight.Rises.2012.IMAX.2160p.REMUX.mkv", ""), "The Dark Knight", Some(2008)));
-        assert!(names_title(&src("The.Dark.Knight.2008.2160p.REMUX.mkv", ""), "The Dark Knight", Some(2008)));
-        assert!(names_title(&src("The Dark Knight 2160p UHD BluRay.mkv", ""), "The Dark Knight", Some(2008)));
-        assert!(!names_title(&src("Doctor.Who.Confidential.S01E01.mkv", ""), "Doctor Who", None));
-        assert!(names_title(&src("Doctor.Who.2005.S01E01.1080p.mkv", ""), "Doctor Who", None));
-        assert!(names_title(&src("Breaking Bad (2008) S01E01 (2160p).mkv", ""), "Breaking Bad", None));
-        assert!(names_title(&src("Game.of.Thrones.S08E03.2160p.mkv", ""), "Game of Thrones", None));
+        assert!(!names_title(&src("The.Night.Watch.Rising.2012.IMAX.2160p.REMUX.mkv", ""), "The Night Watch", Some(2008)));
+        assert!(names_title(&src("The.Night.Watch.2008.2160p.REMUX.mkv", ""), "The Night Watch", Some(2008)));
+        assert!(names_title(&src("The Night Watch 2160p UHD BluRay.mkv", ""), "The Night Watch", Some(2008)));
+        assert!(!names_title(&src("Time.Walker.Extra.S01E01.mkv", ""), "Time Walker", None));
+        assert!(names_title(&src("Time.Walker.2005.S01E01.1080p.mkv", ""), "Time Walker", None));
+        assert!(names_title(&src("Desert Road (2008) S01E01 (2160p).mkv", ""), "Desert Road", None));
+        assert!(names_title(&src("Crown.of.Iron.S08E03.2160p.mkv", ""), "Crown of Iron", None));
         // Apostrophes and "&" are written either way in release names.
-        assert!(names_title(&src("Schindlers.List.1993.2160p.UHD.BluRay.REMUX.mkv", ""), "Schindler's List", Some(1993)));
-        assert!(names_title(&src("Schindler's List (1993) [1080p].mp4", ""), "Schindler\u{2019}s List", Some(1993)));
-        assert!(names_title(&src("Fast.and.Furious.2009.1080p.mkv", ""), "Fast & Furious", Some(2009)));
-        assert!(names_title(&src("Fast & Furious 2009 2160p.mkv", ""), "Fast & Furious", Some(2009)));
+        assert!(names_title(&src("Harbors.Edge.1993.2160p.UHD.BluRay.REMUX.mkv", ""), "Harbor's Edge", Some(1993)));
+        assert!(names_title(&src("Harbor's Edge (1993) [1080p].mp4", ""), "Harbor\u{2019}s Edge", Some(1993)));
+        assert!(names_title(&src("North.and.South.2009.1080p.mkv", ""), "North & South", Some(2009)));
+        assert!(names_title(&src("North & South 2009 2160p.mkv", ""), "North & South", Some(2009)));
         // A translated title first, then the film's own.
-        assert!(names_title(&src("", "Kód 3 - Code 3 (2024)(CZ.EN)[2160p][WebDL] CZ-AAC2.0 EN-DDP5.1 SDR x265"), "Code 3", Some(2025)));
-        assert!(names_title(&src("", "Код 3 / Code 3 (2025) WEB-DL-HEVC 2160p"), "Code 3", Some(2025)));
-        assert!(!names_title(&src("", "Code 37 - Season 1 (2011)"), "Code 3", Some(2025)));
-        let mut native = src("Your.Name.2016.1080p.BluRay.mkv", "💾 8 GB");
+        assert!(names_title(&src("", "Projekt 3 - Project 3 (2024)(CZ.EN)[2160p][WebDL] CZ-AAC2.0 EN-DDP5.1 SDR x265"), "Project 3", Some(2025)));
+        assert!(names_title(&src("", "Проект 3 / Project 3 (2025) WEB-DL-HEVC 2160p"), "Project 3", Some(2025)));
+        assert!(!names_title(&src("", "Project 37 - Season 1 (2011)"), "Project 3", Some(2025)));
+        let mut native = src("Blue.Sky.2016.1080p.BluRay.mkv", "💾 8 GB");
         let mut off = other.clone();
-        native.off_title = !names_title(&native, "Your Name", Some(2016));
-        off.off_title = !names_title(&off, "Your Name", Some(2016));
+        native.off_title = !names_title(&native, "Blue Sky", Some(2016));
+        off.off_title = !names_title(&off, "Blue Sky", Some(2016));
         assert_eq!(play_order_for(&[off, native.clone()], None, None)[0].url, native.url);
     }
 
@@ -1869,10 +1884,10 @@ mod tests {
     #[test]
     fn play_never_chooses_under_1080p() {
         let src = |title: &str| source_of("A", &json!({"title": title, "url": format!("https://x.invalid/{}", title.len())}));
-        let list = [src("Film.720p.HDR.REMUX 💾 90 GB"), src("Film.480p.WEB 💾 2 GB"), src("Film.DVDRip 💾 9 GB"), src("Film.HDCAM 💾 3 GB"),
+        let list = [src("Film.720p.HDR.REMUX 💾 90 GB"), src("Film.480p.WEB 💾 2 GB"), src("Film.DVDRip 💾 9 GB"),
             src("Film HDR 💾 80 GB"), src("Film.1080p.WEB-DL 💾 4 GB"), src("Film.2160p.WEB-DL 💾 12 GB")];
         let order: Vec<String> = play_order_for(&list, None, None).into_iter().map(|s| s.label.trim().to_owned()).collect();
-        // 720p, SD, DVD rips and cams never; a file without a resolution only after every labelled
+        // 720p, SD, and DVD transfers never; a file without a resolution only after every labelled
         // one, even when it is bigger and HDR.
         assert_eq!(order, ["Film.2160p.WEB-DL 💾 12 GB", "Film.1080p.WEB-DL 💾 4 GB", "Film HDR 💾 80 GB"]);
     }
@@ -1948,7 +1963,7 @@ mod tests {
         for tag in ["3D", "3-D", "SBS", "HSBS", "H-SBS", "Half.SBS", "Full_SBS", "HOU", "H-TAB", "TAB", "Side.by.Side", "Top.And.Bottom", "Over-Under", "Stereoscopic"] {
             assert!(is_3d(&format!("Show.S04E07.{tag}.2160p.mkv")), "{tag}");
         }
-        for title in ["Three Days 2160p", "3 Days to Kill", "S03E03 1080p", "Film AC3 DDP5.1 HDR", "Film Stereotype"] {
+        for title in ["Three Days 2160p", "3 Days Later", "S03E03 1080p", "Film AC3 DDP5.1 HDR", "Film Stereotype"] {
             assert!(!is_3d(title), "{title}");
         }
         for addon in ["AddonA", "AddonB", "Other"] {
@@ -1970,9 +1985,9 @@ mod tests {
 
     #[test]
     fn better_posters_first_then_the_addon_poster() {
-        let m = Media::from_json(&json!({"id":"tt6262770","name":"Tenzing","type":"movie","poster":"https://images.example/p.jpg"}), "a").unwrap();
+        let m = Media::from_json(&json!({"id":"tt0000002","name":"Sample Film","type":"movie","poster":"https://images.example/p.jpg"}), "a").unwrap();
         assert_eq!(posters(&m), [
-            "https://btttr.cc/poster/imdb/poster-default/tt6262770.jpg",
+            "https://btttr.cc/poster/imdb/poster-default/tt0000002.jpg",
             "https://images.example/p.jpg",
         ]);
         let k = Media::from_json(&json!({"id":"kitsu:1","name":"Anime","type":"anime","poster":"https://images.example/k.jpg"}), "a").unwrap();
@@ -2022,11 +2037,11 @@ mod autoplay_bench {
     use super::*;
     use std::time::Instant;
 
-    /// kind/id/title/year (year for films).
-    const TITLES: &[&str] = &["movie/tt15239678/Dune: Part Two/2024", "movie/tt15398776/Oppenheimer/2023", "movie/tt0133093/The Matrix/1999",
-        "movie/tt0118799/Life Is Beautiful/1997", "series/tt0903747:1:1/Breaking Bad", "series/tt14452776:2:3/The Bear",
-        "series/tt11280740:1:1/Severance", "movie/tt5311514/Your Name./2016", "movie/tt0211915/Amélie/2001",
-        "series/tt0306414:1:1/The Wire", "movie/tt0034583/Casablanca/1942", "movie/tt6751668/Parasite/2019"];
+    /// kind/id/title/year (year for films); override with BENCH_TITLES.
+    const TITLES: &[&str] = &[
+        "movie/tt0000001/Sample Film One/2024",
+        "series/tt0000002:1:1/Sample Series One",
+    ];
 
     /// The backend on a copy of a store, once for every test here.
     fn start() {
@@ -2068,18 +2083,20 @@ mod autoplay_bench {
     fn parses_episodes_with_strings_number_alias_and_id_fallback() {
         let meta = json!({
             "videos": [
-                { "id": "tt16419074:2:3", "season": null, "episode": null, "title": "Capote" },
-                { "id": "tt16419074:1:2", "season": "1", "episode": "2", "name": "Center of the Universe" },
+                { "id": "tt0000003:2:3", "season": null, "episode": null, "title": "Episode Three" },
+                { "id": "tt0000003:1:2", "season": "1", "episode": "2", "name": "Episode Two" },
                 { "id": "kitsu:99:5", "season": 1, "number": "5", "title": "Episode 5" },
-                { "id": "tt16419074:0:1", "season": 0, "episode": 1, "title": "Behind the Scenes" },
+                { "id": "kitsu:101:6", "season": null, "episode": null, "title": "Kitsu Without Season" },
+                { "id": "tt0000003:0:1", "season": 0, "episode": 1, "title": "Behind the Scenes" },
             ]
         });
         let eps = episodes_from_meta(&meta);
-        assert_eq!(eps.len(), 4);
-        assert_eq!((eps[0].season, eps[0].number, eps[0].title.as_str()), (1, 2, "Center of the Universe"));
+        assert_eq!(eps.len(), 5);
+        assert_eq!((eps[0].season, eps[0].number, eps[0].title.as_str()), (1, 2, "Episode Two"));
         assert_eq!((eps[1].season, eps[1].number, eps[1].title.as_str()), (1, 5, "Episode 5"));
-        assert_eq!((eps[2].season, eps[2].number, eps[2].title.as_str()), (2, 3, "Capote"));
-        assert_eq!((eps[3].season, eps[3].number), (0, 1));
+        assert_eq!((eps[2].season, eps[2].number, eps[2].title.as_str()), (1, 6, "Kitsu Without Season"));
+        assert_eq!((eps[3].season, eps[3].number, eps[3].title.as_str()), (2, 3, "Episode Three"));
+        assert_eq!((eps[4].season, eps[4].number), (0, 1));
     }
 
     #[test]

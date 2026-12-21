@@ -397,23 +397,29 @@ impl Core {
         } else {
             self.installed()?
         };
+        let anime_id = ["kitsu:", "mal:", "anilist:", "anidb:"]
+            .iter()
+            .any(|p| id.len() > p.len() && id[..p.len()].eq_ignore_ascii_case(p));
         Ok(addons
             .into_iter()
             .filter_map(|a| {
                 if a.supports(resource, kind, id) {
                     return Some((a, kind));
                 }
-                if kind.ends_with(".series") {
-                    for fb in ["series", "anime"] {
-                        if a.supports(resource, fb, id) {
-                            return Some((a, fb));
-                        }
-                    }
+                let fallbacks: &[&str] = if kind.ends_with(".series") {
+                    &["series", "anime"]
                 } else if kind.ends_with(".movie") {
-                    for fb in ["movie", "anime"] {
-                        if a.supports(resource, fb, id) {
-                            return Some((a, fb));
-                        }
+                    &["movie", "anime"]
+                } else if kind == "anime" {
+                    &["series", "movie"]
+                } else if anime_id && matches!(kind, "series" | "movie") {
+                    &["anime"]
+                } else {
+                    &[]
+                };
+                for &fb in fallbacks {
+                    if a.supports(resource, fb, id) {
+                        return Some((a, fb));
                     }
                 }
                 None
@@ -784,7 +790,7 @@ impl Core {
                         [&key],
                         |r| r.get(0),
                     )?;
-                    let auto = kind == "movie"
+                    let auto = (kind == "movie" || kind.ends_with(".movie"))
                         && tx.query_row(
                             "SELECT watched FROM playback WHERE media_key=?1 AND video_id=?2",
                             params![key, video],
@@ -1008,4 +1014,61 @@ async fn collect(jobs: &mut JoinSet<(usize, Value)>) -> Result<Vec<Value>> {
     }
     results.sort_by_key(|(i, _)| *i);
     Ok(results.into_iter().map(|(_, v)| v).collect())
+}
+
+#[cfg(test)]
+mod anime_routing_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn series_with_kitsu_id_matches_anime_only_stream_addons_and_vice_versa() {
+        let dir = std::env::temp_dir().join(format!("rstream-core-anime-kind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = Core::open(&dir).unwrap();
+        core.with_db(|db| {
+            let anime_only = json!({
+                "id": "test.anime.streams",
+                "name": "AnimeStreams",
+                "version": "1.0.0",
+                "types": ["anime"],
+                "idPrefixes": ["kitsu:", "mal:"],
+                "resources": ["stream"],
+                "catalogs": []
+            });
+            let series_subs = json!({
+                "id": "test.series.subs",
+                "name": "SeriesSubs",
+                "version": "1.0.0",
+                "types": ["movie", "series"],
+                "idPrefixes": ["tt", "kitsu:"],
+                "resources": ["subtitles"],
+                "catalogs": []
+            });
+            db.execute(
+                "INSERT INTO addons(url,manifest,allow_http,generation) VALUES(?1,?2,0,'g1')",
+                params!["https://anime.example/manifest.json", anime_only.to_string()],
+            )?;
+            db.execute(
+                "INSERT INTO addons(url,manifest,allow_http,generation) VALUES(?1,?2,0,'g2')",
+                params!["https://subs.example/manifest.json", series_subs.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let targets = core
+            .execute(json!({"op": "streams_targets", "type": "series", "id": "kitsu:101:1"}))
+            .await
+            .unwrap();
+        assert_eq!(targets["targets"].as_array().unwrap().len(), 1);
+        assert_eq!(targets["targets"][0]["addon_name"], "AnimeStreams");
+
+        let sub_matches = core
+            .matching_with_kind(&json!({}), "subtitles", "anime", "kitsu:101:1")
+            .unwrap();
+        assert_eq!(sub_matches.len(), 1);
+        assert_eq!(sub_matches[0].1, "series");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

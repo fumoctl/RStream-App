@@ -84,6 +84,8 @@ struct JobSpec {
     key: String,
     media: Media,
     video_id: String,
+    season_ep: Option<(i64, i64)>,
+    abs_ep: Option<u32>,
     episode_hint: Option<String>,
     title: String,
     subtitle: String,
@@ -342,6 +344,8 @@ fn serialize_queue_locked(map: &HashMap<String, ActiveJob>) -> Vec<Value> {
             "key": job.spec.key,
             "media": media_json(&job.spec.media),
             "video_id": job.spec.video_id,
+            "season_ep": job.spec.season_ep.map(|(s, n)| json!([s, n])),
+            "abs_ep": job.spec.abs_ep,
             "episode_hint": job.spec.episode_hint,
             "title": job.spec.title,
             "subtitle": job.spec.subtitle,
@@ -387,10 +391,16 @@ pub(crate) fn load_persisted_downloads_queue() {
             Some("failed") => DownloadState::Failed(s(&item["state"], "error")),
             _ => DownloadState::Paused,
         };
+        let season_ep = item["season_ep"].as_array().and_then(|a| {
+            Some((a.first()?.as_i64()?, a.get(1)?.as_i64()?))
+        });
+        let abs_ep = item["abs_ep"].as_u64().and_then(|n| u32::try_from(n).ok());
         let spec = JobSpec {
             key: key.clone(),
             media,
             video_id: s(item, "video_id"),
+            season_ep,
+            abs_ep,
             episode_hint: item["episode_hint"].as_str().filter(|x| !x.is_empty()).map(str::to_owned),
             title: title.clone(),
             subtitle: s(item, "subtitle"),
@@ -677,12 +687,20 @@ fn subtitle_for_source(source: &Source) -> String {
 }
 
 pub fn episode_code_hint(season: i64, number: i64) -> String {
-    if season > 0 && number > 0 {
+    episode_code_hint_with_abs(season, number, None)
+}
+
+pub fn episode_code_hint_with_abs(season: i64, number: i64, abs_ep: Option<u32>) -> String {
+    let base = if season > 0 && number > 0 {
         format!("S{:02}E{:02}", season, number)
     } else if number > 0 {
         format!("E{:02}", number)
     } else {
-        String::new()
+        return String::new();
+    };
+    match abs_ep.filter(|&a| season > 1 && i64::from(a) > number) {
+        Some(a) => format!("{base}#{a}"),
+        None => base,
     }
 }
 
@@ -702,6 +720,8 @@ pub fn save_source(
         key,
         media,
         video_id,
+        season_ep: None,
+        abs_ep: None,
         episode_hint,
         title,
         subtitle,
@@ -727,6 +747,8 @@ pub fn save_episode_with_lock(
         key,
         media,
         video_id: episode.id,
+        season_ep: Some((episode.season, episode.number)),
+        abs_ep: None,
         episode_hint,
         title,
         subtitle: lock.quality.clone().unwrap_or_else(|| lock.addon.clone()),
@@ -787,20 +809,25 @@ pub fn queue_batch_with_lock(
     target: &SaveTarget,
 ) -> usize {
     let missing = missing_episodes_for_batch_target(media, episodes, target);
-    let lock = StreamMatcherLock::from_source(&reference_source);
+    let season_pack_eps = Some(episodes.iter().filter(|x| x.season == reference_ep.season).count()).filter(|&n| n > 0);
+    let ref_season = (reference_ep.season >= 0).then_some(reference_ep.season as u32);
+    let lock = StreamMatcherLock::from_source_for_episode(&reference_source, season_pack_eps, ref_season);
     let mut queued = 0usize;
     let mut last_snapshot = None;
     for ep in missing {
+        let abs_ep = EpisodeTarget::from_episodes(&ep.id, episodes).and_then(|t| t.abs_episode);
+        let hint = episode_code_hint_with_abs(ep.season, ep.number, abs_ep);
+        let episode_hint = (!hint.is_empty()).then_some(hint).or_else(|| Some(ep.id.clone()));
         let spec = if ep.id == reference_ep.id {
             let key = download_key_for_media(media, &ep.id);
             let title = format!("{} {}", media.name, ep.label());
             let subtitle = subtitle_for_source(&reference_source);
-            let hint = episode_code_hint(ep.season, ep.number);
-            let episode_hint = (!hint.is_empty()).then_some(hint).or_else(|| Some(ep.id.clone()));
             JobSpec {
                 key,
                 media: media.clone(),
                 video_id: ep.id,
+                season_ep: Some((ep.season, ep.number)),
+                abs_ep,
                 episode_hint,
                 title,
                 subtitle,
@@ -811,12 +838,12 @@ pub fn queue_batch_with_lock(
         } else {
             let key = download_key_for_media(media, &ep.id);
             let title = format!("{} {}", media.name, ep.label());
-            let hint = episode_code_hint(ep.season, ep.number);
-            let episode_hint = (!hint.is_empty()).then_some(hint).or_else(|| Some(ep.id.clone()));
             JobSpec {
                 key,
                 media: media.clone(),
                 video_id: ep.id,
+                season_ep: Some((ep.season, ep.number)),
+                abs_ep,
                 episode_hint,
                 title,
                 subtitle: lock.quality.clone().unwrap_or_else(|| lock.addon.clone()),
@@ -932,12 +959,15 @@ async fn run_job_attempt(
         Some(s) => s,
         None => {
             let lock = spec.matcher_lock.as_ref().ok_or_else(|| StopReason::Failed(anyhow!("Missing stream matcher")))?;
+            let target = (!is_film_kind(&spec.media.kind))
+                .then(|| EpisodeTarget::from_video_with_abs(&spec.video_id, spec.season_ep, spec.abs_ep))
+                .flatten();
             let (candidates, _) = tokio::select! {
                 biased;
                 _ = stop_token.cancelled() => return Err(classify_stop(&keep_partial)),
-                res = sources(&spec.media.kind, &spec.video_id) => res.map_err(StopReason::Failed)?,
+                res = sources_for(&spec.media.kind, &spec.video_id, Some(&spec.media.name), target) => res.map_err(StopReason::Failed)?,
             };
-            let matched = match_episode_source(lock, &candidates)
+            let matched = match_episode_source_for(lock, &candidates, Some(&spec.media.name), target)
                 .ok_or_else(|| StopReason::Failed(anyhow!("No matching stream found for {}", spec.title)))?;
             let sub = subtitle_for_source(&matched);
             store_resolved_source(&spec.key, attempt_id, &matched, &sub);
@@ -1642,12 +1672,12 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(5)).await;
             });
 
-            let media = Media::from_json(&json!({"id":"tt1375666","type":"movie","name":"Inception"}), CANONICAL_ADDON).unwrap();
-            let key = download_key(&media.key(), "tt1375666");
-            let url = format!("http://{addr}/inception.mkv");
-            let src = source_of("TestAddon", &json!({"title": "Inception 1080p", "url": url}));
+            let media = Media::from_json(&json!({"id":"tt0000011","type":"movie","name":"Sample Film A"}), CANONICAL_ADDON).unwrap();
+            let key = download_key(&media.key(), "tt0000011");
+            let url = format!("http://{addr}/film_a.mkv");
+            let src = source_of("TestAddon", &json!({"title": "Sample Film A 1080p", "url": url}));
 
-            save_source(media.clone(), "tt1375666".into(), "Inception".into(), "1080p".into(), src, None, SaveTarget::Local).unwrap();
+            save_source(media.clone(), "tt0000011".into(), "Sample Film A".into(), "1080p".into(), src, None, SaveTarget::Local).unwrap();
             first_chunk_sent.notified().await;
             tokio::time::sleep(Duration::from_millis(80)).await;
 
@@ -1683,11 +1713,11 @@ mod tests {
             assert!(seen_ranges.lock().unwrap()[1].contains("range: bytes=16384-"));
 
             // Now test `cancel_download` cleans up partial `.part` files completely.
-            let media2 = Media::from_json(&json!({"id":"tt0133093","type":"movie","name":"The Matrix"}), CANONICAL_ADDON).unwrap();
-            let key2 = download_key(&media2.key(), "tt0133093");
-            let url2 = format!("http://{addr}/matrix.mkv");
-            let src2 = source_of("TestAddon", &json!({"title": "The Matrix 1080p", "url": url2}));
-            save_source(media2, "tt0133093".into(), "The Matrix".into(), "1080p".into(), src2, None, SaveTarget::Local).unwrap();
+            let media2 = Media::from_json(&json!({"id":"tt0000012","type":"movie","name":"Sample Film B"}), CANONICAL_ADDON).unwrap();
+            let key2 = download_key(&media2.key(), "tt0000012");
+            let url2 = format!("http://{addr}/film_b.mkv");
+            let src2 = source_of("TestAddon", &json!({"title": "Sample Film B 1080p", "url": url2}));
+            save_source(media2, "tt0000012".into(), "Sample Film B".into(), "1080p".into(), src2, None, SaveTarget::Local).unwrap();
             first_chunk_sent.notified().await;
             tokio::time::sleep(Duration::from_millis(80)).await;
 
@@ -1720,42 +1750,42 @@ mod tests {
         // 1. Human-readable remote paths & Cinemeta canonicalization (stripping private addon_url).
         let trakt_show = Media::from_json(
             &json!({
-                "id": "tmdb:1396",
-                "imdb_id": "tt0903747",
+                "id": "tmdb:100",
+                "imdb_id": "tt0000021",
                 "type": "series",
-                "name": "The Breaking Bad",
-                "releaseInfo": "2008–2013",
+                "name": "The Sample Series",
+                "releaseInfo": "2020–2024",
             }),
             "https://private.addon.example/my-secret-token/manifest.json",
         )
         .unwrap();
         let canon = remote_db::canonicalize_catalog_media(trakt_show.clone());
-        assert_eq!(canon.id, "tt0903747");
+        assert_eq!(canon.id, "tt0000021");
         assert_eq!(canon.addon_url, CANONICAL_ADDON);
         assert_eq!(
-            download_key_for_media(&trakt_show, "tmdb:1396:1:2"),
-            "series|tt0903747|tt0903747:1:2"
+            download_key_for_media(&trakt_show, "tmdb:100:1:2"),
+            "series|tt0000021|tt0000021:1:2"
         );
         assert_eq!(
-            remote_object_path(&canon, "tt0903747:1:2", "Breaking Bad S1 E2", "ep.mkv"),
-            "RStream/Series/B/The Breaking Bad (2008)/Season 01/The Breaking Bad - S01E02.mkv"
+            remote_object_path(&canon, "tt0000021:1:2", "Sample Series S1 E2", "ep.mkv"),
+            "RStream/Series/S/The Sample Series (2020)/Season 01/The Sample Series - S01E02.mkv"
         );
         let num_movie = Media::from_json(
-            &json!({"id": "tt8579674", "type": "movie", "name": "1917", "releaseInfo": "2019"}),
+            &json!({"id": "tt0000031", "type": "movie", "name": "2099", "releaseInfo": "2021"}),
             CANONICAL_ADDON,
         )
         .unwrap();
         assert_eq!(
-            remote_object_path(&num_movie, "tt8579674", "1917", "1917.mp4"),
-            "RStream/Movies/#/1917 (2019)/1917 (2019).mp4"
+            remote_object_path(&num_movie, "tt0000031", "2099", "2099.mp4"),
+            "RStream/Movies/#/2099 (2021)/2099 (2021).mp4"
         );
         let kitsu_ova = Media::from_json(
-            &json!({"id": "kitsu:1264", "type": "series", "name": "Open Special", "releaseInfo": "2008"}),
+            &json!({"id": "kitsu:100", "type": "series", "name": "Open Special", "releaseInfo": "2008"}),
             "https://catalog.example/manifest.json",
         )
         .unwrap();
         assert_eq!(
-            remote_object_path(&kitsu_ova, "kitsu:1264:1", "Open Special E1", "ova.mkv"),
+            remote_object_path(&kitsu_ova, "kitsu:100:1", "Open Special E1", "ova.mkv"),
             "RStream/Series/O/Open Special (2008)/Open Special - Episode 01.mkv"
         );
 
@@ -1782,13 +1812,13 @@ mod tests {
         // Device A writes 42 episodes (crossing the 40-event delta compaction threshold!).
         *TEST_DOWNLOADS_ROOT.lock().unwrap() = Some(root_a.clone());
         for ep in 1..=41u32 {
-            let vid = format!("tt0903747:1:{ep}");
+            let vid = format!("tt0000021:1:{ep}");
             remote_db::upsert_download_entry(DownloadEntry {
                 id: String::new(),
                 key: String::new(),
                 media: trakt_show.clone(),
-                video_id: format!("tmdb:1396:1:{ep}"),
-                title: format!("The Breaking Bad S1 E{ep}"),
+                video_id: format!("tmdb:100:1:{ep}"),
+                title: format!("The Sample Series S1 E{ep}"),
                 subtitle: "1080p HDR".into(),
                 path: PathBuf::from(remote_object_path(&canon, &vid, "", "ep.mkv")),
                 remote: Some("shared_vault".into()),
@@ -1826,16 +1856,16 @@ mod tests {
             id: String::new(),
             key: String::new(),
             media: num_movie.clone(),
-            video_id: "tt8579674".into(),
-            title: "1917".into(),
+            video_id: "tt0000031".into(),
+            title: "2099".into(),
             subtitle: "4K HDR10+".into(),
-            path: PathBuf::from(remote_object_path(&num_movie, "tt8579674", "1917", "1917.mp4")),
+            path: PathBuf::from(remote_object_path(&num_movie, "tt0000031", "2099", "2099.mp4")),
             remote: Some("shared_vault".into()),
             bytes: 8_000_000_000,
             downloaded_at: 1_700_001_000,
         })
         .unwrap();
-        remote_db::delete_download_entry("series|tt0903747|tt0903747:1:3").unwrap();
+        remote_db::delete_download_entry("series|tt0000021|tt0000021:1:3").unwrap();
         remote_db::sync_remote_db("shared_vault").unwrap();
 
         // Device C (brand-new install connecting to existing remote) pulls delta + peer event batch:
@@ -1849,8 +1879,8 @@ mod tests {
             id: String::new(),
             key: String::new(),
             media: canon.clone(),
-            video_id: "tt0903747:1:1".into(),
-            title: "The Breaking Bad S1 E1".into(),
+            video_id: "tt0000021:1:1".into(),
+            title: "The Sample Series S1 E1".into(),
             subtitle: "1080p".into(),
             path: local_ep1,
             remote: None,
@@ -1862,10 +1892,10 @@ mod tests {
         remote_db::sync_remote_db("shared_vault").unwrap();
         let (_, total_c) = remote_db::list_downloads_paged("", 10, 0);
         assert_eq!(total_c, 42, "40 remote episodes + 1 remote movie + 1 local episode");
-        assert!(find_download("series|tt0903747|https://canonical.rstream.invalid/manifest.json", "tt0903747:1:3").is_none());
+        assert!(find_download("series|tt0000021|https://canonical.rstream.invalid/manifest.json", "tt0000021:1:3").is_none());
 
         // Stream options for S1 E1 include BOTH Local device (first) and Rclone (shared_vault) (second)!
-        let stream_opts = remote_db::saved_sources_for("series", "tt0903747:1:1");
+        let stream_opts = remote_db::saved_sources_for("series", "tt0000021:1:1");
         assert_eq!(stream_opts.len(), 2);
         assert_eq!(stream_opts[0].addon, "Local device");
         assert_eq!(stream_opts[1].addon, "Rclone (shared_vault)");
@@ -1941,7 +1971,7 @@ mod tests {
 
             *TEST_DOWNLOADS_ROOT.lock().unwrap() = Some(root_a.clone());
             let show = Media::from_json(
-                &json!({"id": "tt1748166", "type": "series", "name": "Pioneer One"}),
+                &json!({"id": "tt0000022", "type": "series", "name": "Series Beta"}),
                 CANONICAL_ADDON,
             )
             .unwrap();
@@ -1949,7 +1979,7 @@ mod tests {
                 "StreamAddon",
                 &json!({
                     "name": "StreamAddon\n1080p",
-                    "title": "[EncoderA] Pioneer One\n💾 216.71 MB",
+                    "title": "[EncoderA] Series Beta\n💾 216.71 MB",
                     "infoHash": "1111000011110000111100001111000011110000",
                     "fileIdx": 1,
                     "behaviorHints": { "bingeGroup": "addon-a|1111000011110000111100001111000011110000" }
@@ -1959,7 +1989,7 @@ mod tests {
             remote_db::save_binge_lock(&show, &lock);
             remote_db::sync_profile_remote("profile_cloud", "default").unwrap();
 
-            // Device B on profile `"default"` receives the Pioneer One `[EncoderA]` bingeGroup lock!
+            // Device B on profile `"default"` receives the Series Beta `[EncoderA]` bingeGroup lock!
             *TEST_DOWNLOADS_ROOT.lock().unwrap() = Some(root_b.clone());
             let changed_b = remote_db::sync_profile_remote("profile_cloud", "default").unwrap();
             assert!(changed_b >= 1);
@@ -2072,14 +2102,14 @@ mod tests {
             });
 
             // 1. Start v1, pause at 16 KiB, also plant a dummy resumable-* dir & stage-*.part, then switch to v2.
-            let media = Media::from_json(&json!({"id":"tt0816692","type":"movie","name":"Interstellar"}), CANONICAL_ADDON).unwrap();
-            let key = download_key_for_media(&media, "tt0816692");
+            let media = Media::from_json(&json!({"id":"tt0000013","type":"movie","name":"Sample Film C"}), CANONICAL_ADDON).unwrap();
+            let key = download_key_for_media(&media, "tt0000013");
             let url1 = format!("http://{addr}/v1.mkv");
             let url2 = format!("http://{addr}/v2.mkv");
             save_source(
                 media.clone(),
-                "tt0816692".into(),
-                "Interstellar".into(),
+                "tt0000013".into(),
+                "Sample Film C".into(),
                 "1080p".into(),
                 source_of("Addon", &json!({"title": "v1", "url": url1})),
                 None,
@@ -2108,8 +2138,8 @@ mod tests {
             // Replace paused job with different URL (`v2.mkv`): old `.part`, `stage-*`, and `resumable-*` must be wiped!
             save_source(
                 media,
-                "tt0816692".into(),
-                "Interstellar".into(),
+                "tt0000013".into(),
+                "Sample Film C".into(),
                 "1080p".into(),
                 source_of("Addon", &json!({"title": "v2", "url": url2})),
                 None,
@@ -2181,14 +2211,27 @@ mod tests {
         }
 
         // Verify path sanitization & kitsu addon URL invariants first.
-        let kitsu_m = Media::from_json(&json!({"id": "kitsu:1264", "type": "series", "name": "NUL"}), "https://priv/manifest.json").unwrap();
+        let kitsu_m = Media::from_json(&json!({"id": "kitsu:100", "type": "series", "name": "NUL"}), "https://priv/manifest.json").unwrap();
         assert_eq!(
-            remote_db::sanitized_media_json(&kitsu_m, "kitsu:1264")["addon_url"],
+            remote_db::sanitized_media_json(&kitsu_m, "kitsu:100")["addon_url"],
             CANONICAL_ADDON
         );
         assert_eq!(
-            remote_object_path(&kitsu_m, "kitsu:1264:1", "CON . . . ", "a.mkv"),
+            remote_object_path(&kitsu_m, "kitsu:100:1", "CON . . . ", "a.mkv"),
             "RStream/Series/N/_NUL/_NUL - Episode 01.mkv"
+        );
+        let anime_m = Media::from_json(
+            &json!({"id": "tt0000023", "type": "series", "name": "Series Alpha", "releaseInfo": "2007-2009"}),
+            CANONICAL_ADDON,
+        )
+        .unwrap();
+        assert_eq!(
+            remote_object_path(&anime_m, "kitsu:101:1", "Series Alpha S1 E1", "a.mkv"),
+            "RStream/Series/S/Series Alpha (2007)/Season 01/Series Alpha - S01E01.mkv"
+        );
+        assert_eq!(
+            remote_object_path(&anime_m, "kitsu:102:1", "Series Alpha S2 E1", "a.mkv"),
+            "RStream/Series/S/Series Alpha (2007)/Season 02/Series Alpha - S02E01.mkv"
         );
         let long_cjk = "あ".repeat(60); // 180 UTF-8 bytes
         let long_m = Media::from_json(&json!({"id": "tt1234567", "type": "movie", "name": format!(" {long_cjk} . . ")}), CANONICAL_ADDON).unwrap();
@@ -2227,9 +2270,9 @@ mod tests {
             "op": "sync_apply",
             "media": [{
                 "type": "movie",
-                "id": "tt0133093",
+                "id": "tt0000012",
                 "addon_url": CANONICAL_ADDON,
-                "meta": {"id": "tt0133093", "type": "movie", "name": "The Matrix"},
+                "meta": {"id": "tt0000012", "type": "movie", "name": "Sample Film B"},
                 "saved": true,
                 "watched": false,
                 "position_ms": 0,
@@ -2261,7 +2304,7 @@ mod tests {
         {
             let conn_b = rusqlite::Connection::open(root_b.join("downloads.sqlite")).unwrap();
             let hlc_b: String = conn_b
-                .query_row("SELECT updated_hlc FROM profile_kv_hlc WHERE item_key = 'movie|tt0133093'", [], |r| r.get(0))
+                .query_row("SELECT updated_hlc FROM profile_kv_hlc WHERE item_key = 'movie|tt0000012'", [], |r| r.get(0))
                 .unwrap();
             let parts: Vec<&str> = hlc_b.split('-').collect();
             assert_eq!(parts[0].len(), 15);
@@ -2279,9 +2322,9 @@ mod tests {
         let lib_a = rt.block_on(core_a.execute(json!({"op": "library"}))).unwrap();
         assert_eq!(lib_a["items"].as_array().unwrap().len(), 1);
 
-        let matrix = Media::from_json(&json!({"id": "tt0133093", "type": "movie", "name": "The Matrix"}), CANONICAL_ADDON).unwrap();
-        rt.block_on(core_a.execute(json!({"op": "forget", "type": "movie", "id": "tt0133093", "addon_url": CANONICAL_ADDON}))).unwrap();
-        remote_db::queue_media_forget_tombstone(&matrix);
+        let film_b = Media::from_json(&json!({"id": "tt0000012", "type": "movie", "name": "Sample Film B"}), CANONICAL_ADDON).unwrap();
+        rt.block_on(core_a.execute(json!({"op": "forget", "type": "movie", "id": "tt0000012", "addon_url": CANONICAL_ADDON}))).unwrap();
+        remote_db::queue_media_forget_tombstone(&film_b);
         remote_db::sync_profile_remote_with_core("vault_1", "default", Some(&core_a)).unwrap();
 
         *TEST_DOWNLOADS_ROOT.lock().unwrap() = Some(root_b.clone());
@@ -2298,8 +2341,8 @@ mod tests {
                 json!({
                     "op": "media",
                     "hlc": "999999999999999-000005-ffffffffffffffff",
-                    "key": "movie|tt0468569",
-                    "item": {"type": "movie", "id": "tt0468569", "addon_url": CANONICAL_ADDON, "meta": {"id": "tt0468569", "type": "movie", "name": "TDK"}, "saved": true, "updated": 100, "deleted": false}
+                    "key": "movie|tt0000014",
+                    "item": {"type": "movie", "id": "tt0000014", "addon_url": CANONICAL_ADDON, "meta": {"id": "tt0000014", "type": "movie", "name": "Sample Film D"}, "saved": true, "updated": 100, "deleted": false}
                 })
             )
             .as_bytes(),
@@ -2496,13 +2539,13 @@ mod tests {
 
         let local_f = dir.join("downloads/ep1.mkv");
         std::fs::write(&local_f, b"video").unwrap();
-        let show = Media::from_json(&json!({"id": "tt0903747", "type": "series", "name": "Breaking Bad"}), CANONICAL_ADDON).unwrap();
+        let show = Media::from_json(&json!({"id": "tt0000021", "type": "series", "name": "Sample Series"}), CANONICAL_ADDON).unwrap();
         remote_db::upsert_download_entry(DownloadEntry {
             id: String::new(),
             key: String::new(),
             media: show.clone(),
-            video_id: "tt0903747:1:1".into(),
-            title: "Breaking Bad S1 E1".into(),
+            video_id: "tt0000021:1:1".into(),
+            title: "Sample Series S1 E1".into(),
             subtitle: "1080p".into(),
             path: local_f,
             remote: None,
@@ -2514,17 +2557,17 @@ mod tests {
         assert!(e1 > e0, "upsert must advance downloads_epoch");
         assert_eq!(remote_db::downloads_epoch(), e1, "read-only checks must not advance downloads_epoch");
 
-        remove_download("series|tt0903747|tt0903747:1:1").unwrap();
+        remove_download("series|tt0000021|tt0000021:1:1").unwrap();
         let e2 = remote_db::downloads_epoch();
         assert!(e2 > e1, "delete must advance downloads_epoch");
 
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         rt.block_on(async {
             let eps = vec![
-                Episode { id: "tt0903747:1:2".into(), season: 1, number: 2, title: "E2".into(), thumbnail: String::new(), overview: String::new(), released: String::new() },
-                Episode { id: "tt0903747:1:3".into(), season: 1, number: 3, title: "E3".into(), thumbnail: String::new(), overview: String::new(), released: String::new() },
+                Episode { id: "tt0000021:1:2".into(), season: 1, number: 2, title: "E2".into(), thumbnail: String::new(), overview: String::new(), released: String::new() },
+                Episode { id: "tt0000021:1:3".into(), season: 1, number: 3, title: "E3".into(), thumbnail: String::new(), overview: String::new(), released: String::new() },
             ];
-            let src = source_of("TestAddon", &json!({"title": "[Grp] Breaking Bad S01E02 1080p", "url": "http://127.0.0.1:9/ep.mkv"}));
+            let src = source_of("TestAddon", &json!({"title": "[GroupA] Sample Series S01E02 1080p", "url": "http://127.0.0.1:9/ep.mkv"}));
             let queued = queue_batch_with_lock(&show, &eps[0], src, &eps, &SaveTarget::Local);
             assert_eq!(queued, 2);
             let persisted: Value = serde_json::from_str(&std::fs::read_to_string(downloads_queue_path()).unwrap()).unwrap();
