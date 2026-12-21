@@ -378,15 +378,18 @@ fn launch_play_request(
                                 if let Some(aid) = audio_id {
                                     state_live.select(true, Some(aid));
                                 }
+                                let mut chosen_primary_sid = s.tracks.iter().find(|t| !t.audio && t.selected && !t.secondary).map(|t| t.id);
                                 match sub_fb {
                                     player_rules::Fallback::Nothing => {}
                                     player_rules::Fallback::Off(_) => {
+                                        chosen_primary_sid = None;
                                         state_live.select(false, None);
                                     }
                                     player_rules::Fallback::Embedded(sid) => {
                                         if language_check && pref.is_none() {
                                             state_live.finish(Finish::OtherLanguage);
                                         } else {
+                                            chosen_primary_sid = Some(sid);
                                             state_live.select(false, Some(sid));
                                         }
                                     }
@@ -400,10 +403,11 @@ fn launch_play_request(
                                                 .and_then(|p| p.sub_lang.clone())
                                                 .or(global_lang.clone()),
                                         ) {
+                                            let want2 = pref.as_ref().and_then(|p| p.secondary_sub_lang.clone());
                                             let l = state_live.clone();
                                             tokio::spawn(async move {
                                                 if let Ok(list) = backend::online_subtitles(&k, &v).await {
-                                                    let ranked = backend::rank_subtitles(list, Some(&want));
+                                                    let ranked = backend::rank_subtitles(list.clone(), Some(&want));
                                                     if let Some(first) = ranked.first() {
                                                         if backend::track_in_language(&first.code, &want) || first.code.eq_ignore_ascii_case(&want) {
                                                             let path = backend::fetch_subtitle(&first.url).await;
@@ -415,9 +419,56 @@ fn launch_play_request(
                                                             }
                                                         }
                                                     }
+                                                    if let Some(w2) = want2 {
+                                                        let ranked2 = backend::rank_subtitles(list, Some(&w2));
+                                                        if let Some(sec) = ranked2.first() {
+                                                            if backend::track_in_language(&sec.code, &w2) || sec.code.eq_ignore_ascii_case(&w2) {
+                                                                let path2 = backend::fetch_subtitle(&sec.url).await;
+                                                                if !path2.is_empty() {
+                                                                    let (ul, lbl, cd) = (l.clone(), sec.language.clone(), sec.code.clone());
+                                                                    let _ = tokio::task::spawn_blocking(move || {
+                                                                        let _ = ul.add_subtitle(&path2, &lbl, &cd);
+                                                                    }).await;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             });
                                         }
+                                    }
+                                }
+                                if !matches!(sub_fb, player_rules::Fallback::Download) {
+                                    match player_rules::secondary_fallback(&s.tracks, chosen_primary_sid, pref.as_ref()) {
+                                        Some(player_rules::Fallback::Embedded(sid2)) => {
+                                            state_live.select_secondary_subtitle(Some(sid2));
+                                        }
+                                        Some(player_rules::Fallback::Download) => {
+                                            if let (Some(k), Some(v), Some(w2)) = (
+                                                kind_sub.clone(),
+                                                vid_sub.clone(),
+                                                pref.as_ref().and_then(|p| p.secondary_sub_lang.clone()),
+                                            ) {
+                                                let l = state_live.clone();
+                                                tokio::spawn(async move {
+                                                    if let Ok(list) = backend::online_subtitles(&k, &v).await {
+                                                        let ranked = backend::rank_subtitles(list, Some(&w2));
+                                                        if let Some(sec) = ranked.first() {
+                                                            if backend::track_in_language(&sec.code, &w2) || sec.code.eq_ignore_ascii_case(&w2) {
+                                                                let path = backend::fetch_subtitle(&sec.url).await;
+                                                                if !path.is_empty() {
+                                                                    let (ul, lbl, cd) = (l.clone(), sec.language.clone(), sec.code.clone());
+                                                                    let _ = tokio::task::spawn_blocking(move || {
+                                                                        let _ = ul.add_subtitle(&path, &lbl, &cd);
+                                                                    }).await;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -1697,6 +1748,35 @@ pub async fn cancel_playback() -> Result<(), String> {
         .map_err(|e| format!("{e}"))
 }
 
+fn remember_sub_pref(live: &crate::engine::Live) {
+    let Some((m, _)) = &live.request.record else { return };
+    let tracks = live.state().tracks;
+    let any_on = tracks.iter().any(|t| !t.audio && t.selected);
+    let p_lang = tracks
+        .iter()
+        .find(|t| !t.audio && t.selected && !t.secondary)
+        .map(|t| t.lang.clone())
+        .filter(|l| !l.is_empty());
+    let s_lang = tracks
+        .iter()
+        .find(|t| !t.audio && t.selected && t.secondary)
+        .map(|t| t.lang.clone())
+        .filter(|l| !l.is_empty());
+    backend::save_track_pref(&m.key(), |p| {
+        if !any_on {
+            p.sub_off = true;
+            p.sub_lang = None;
+            p.secondary_sub_lang = None;
+        } else {
+            p.sub_off = false;
+            if p_lang.is_some() {
+                p.sub_lang = p_lang;
+            }
+            p.secondary_sub_lang = s_lang;
+        }
+    });
+}
+
 #[tauri::command]
 pub async fn player_action(action: String, payload: Value) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || player_action_blocking(action, payload))
@@ -1775,10 +1855,13 @@ fn player_action_blocking(action: String, payload: Value) -> Result<Value, Strin
         "set_volume" => live.set_volume(payload["volume"].as_f64().unwrap_or(100.0)),
         "toggle_mute" => live.toggle_mute(),
         "set_sub_delay" => live.set_sub_delay(payload["seconds"].as_f64().unwrap_or(0.0)),
+        "set_secondary_sub_delay" => live.set_secondary_sub_delay(payload["seconds"].as_f64().unwrap_or(0.0)),
         "set_audio_delay" => live.set_audio_delay(payload["seconds"].as_f64().unwrap_or(0.0)),
         "set_sub_scale" => live.set_sub_scale(payload["scale"].as_f64().unwrap_or(1.05)),
+        "set_secondary_sub_scale" => live.set_secondary_sub_scale(payload["scale"].as_f64().unwrap_or(1.05)),
         "set_sub_pos" => live.set_sub_pos(payload["pos"].as_i64().unwrap_or(100) as i32),
         "set_sub_bg" => live.set_sub_bg(payload["on"].as_bool().unwrap_or(false)),
+        "set_sub_stack" => live.set_sub_stack(payload["on"].as_bool().unwrap_or(true)),
         "select_audio" => {
             let id = payload["id"].as_i64();
             live.select(true, id);
@@ -1793,24 +1876,36 @@ fn player_action_blocking(action: String, payload: Value) -> Result<Value, Strin
         "select_sub" => {
             let id = payload["id"].as_i64();
             live.select(false, id);
-            if let Some((m, _)) = &live.request.record {
-                match id {
-                    None => backend::save_track_pref(&m.key(), |p| {
-                        p.sub_off = true;
-                        p.sub_lang = None;
-                    }),
-                    Some(sid) => {
-                        if let Some(tr) = live.state().tracks.into_iter().find(|t| !t.audio && t.id == sid) {
-                            if !tr.lang.is_empty() {
-                                backend::save_track_pref(&m.key(), |p| {
-                                    p.sub_off = false;
-                                    p.sub_lang = Some(tr.lang);
-                                });
-                            }
-                        }
-                    }
-                }
-            }
+            remember_sub_pref(&live);
+        }
+        "toggle_sub" => {
+            let id = payload["id"].as_i64();
+            live.toggle_subtitle(id);
+            remember_sub_pref(&live);
+            let st = live.state();
+            return Ok(json!({
+                "ok": true,
+                "label": live.active_subtitle_label(),
+                "tracks": st.tracks,
+                "html_captions": st.html_captions,
+                "subtitle": st.subtitle,
+                "secondary_subtitle": st.secondary_subtitle,
+            }));
+        }
+        "swap_subs" => {
+            live.swap_subtitles();
+            remember_sub_pref(&live);
+            let st = live.state();
+            return Ok(json!({
+                "ok": true,
+                "label": live.active_subtitle_label(),
+                "tracks": st.tracks,
+                "html_captions": st.html_captions,
+                "subtitle": st.subtitle,
+                "secondary_subtitle": st.secondary_subtitle,
+                "sub_delay": st.sub_delay,
+                "secondary_sub_delay": st.secondary_sub_delay,
+            }));
         }
         "cycle_audio" => {
             let label = live.cycle_track(true);
@@ -1818,6 +1913,7 @@ fn player_action_blocking(action: String, payload: Value) -> Result<Value, Strin
         }
         "cycle_sub" => {
             let label = live.cycle_track(false);
+            remember_sub_pref(&live);
             return Ok(json!({ "label": label }));
         }
         "set_fit" => {
@@ -1908,19 +2004,15 @@ pub async fn player_load_online_subtitle(
         .map_err(|_| "lock poisoned".to_owned())?
         .clone()
         .ok_or_else(|| "No active player".to_owned())?;
-    if let Some((m, _)) = &live.request.record {
-        if !code.is_empty() {
-            let c = code.clone();
-            backend::save_track_pref(&m.key(), |p| {
-                p.sub_off = false;
-                p.sub_lang = Some(c);
-            });
-        }
-    }
-    tokio::task::spawn_blocking(move || live.add_subtitle(&path, &language, &code))
-        .await
-        .map_err(|e| format!("{e}"))?
-        .map_err(|e| format!("{e:#}"))
+    let id = tokio::task::spawn_blocking(move || {
+        let added = live.add_subtitle(&path, &language, &code)?;
+        remember_sub_pref(&live);
+        Ok::<i64, anyhow::Error>(added)
+    })
+    .await
+    .map_err(|e| format!("{e}"))?
+    .map_err(|e| format!("{e:#}"))?;
+    Ok(id)
 }
 
 // ================================================================ mpv.conf / input.conf / GLSL Shaders
@@ -2246,8 +2338,10 @@ pub struct SettingsPatch {
     pub stream_language: Option<String>,
     pub hdr_output: Option<bool>,
     pub sub_scale: Option<f64>,
+    pub secondary_sub_scale: Option<f64>,
     pub sub_pos: Option<i32>,
     pub sub_bg: Option<bool>,
+    pub sub_stack: Option<bool>,
     pub auto_next: Option<bool>,
     pub torrent_killswitch: Option<bool>,
     pub torrent_bind_interface: Option<String>,
@@ -2283,11 +2377,17 @@ pub async fn update_app_settings(patch: SettingsPatch) -> Result<backend::Settin
             if let Some(v) = patch.sub_scale {
                 cfg.sub_scale = v.clamp(0.6, 2.0);
             }
+            if let Some(v) = patch.secondary_sub_scale {
+                cfg.secondary_sub_scale = v.clamp(0.6, 2.0);
+            }
             if let Some(v) = patch.sub_pos {
                 cfg.sub_pos = v.clamp(70, 100);
             }
             if let Some(v) = patch.sub_bg {
                 cfg.sub_bg = v;
+            }
+            if let Some(v) = patch.sub_stack {
+                cfg.sub_stack = v;
             }
             if let Some(v) = patch.auto_next {
                 cfg.auto_next = v;

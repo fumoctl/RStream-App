@@ -18,12 +18,16 @@ pub struct Settings {
     pub hdr_output: bool,
     /// Android: true = Direct to display (MediaCodec), false = Rendered by mpv (software + gpu-next).
     pub android_direct: bool,
-    /// Subtitle font scale (0.6..=2.0, default 1.05).
+    /// Primary subtitle font scale (0.6..=2.0, default 1.05).
     pub sub_scale: f64,
+    /// Secondary subtitle font scale (0.6..=2.0, defaults to `sub_scale`).
+    pub secondary_sub_scale: f64,
     /// Subtitle vertical position from top in percent (75..=100, default 100).
     pub sub_pos: i32,
     /// Draw a subtle dark pill behind subtitles for legibility over bright scenes.
     pub sub_bg: bool,
+    /// Stack dual subtitles together at the bottom (Language Reactor style) instead of Top + Bottom.
+    pub sub_stack: bool,
     /// Automatically count down to the next episode at credits or end of episode.
     pub auto_next: bool,
     /// Block all BitTorrent P2P traffic unless a VPN tunnel or bound interface is active.
@@ -69,7 +73,7 @@ impl Default for Settings {
         Settings {
             better_posters: true, tmdb_key: None,
             stream_language: Some(DEFAULT_LANGUAGE.into()), hdr_output: true, android_direct: true,
-            sub_scale: 1.05, sub_pos: 100, sub_bg: false, auto_next: true,
+            sub_scale: 1.05, secondary_sub_scale: 1.05, sub_pos: 100, sub_bg: false, sub_stack: true, auto_next: true,
             torrent_killswitch: false, torrent_bind_interface: None, default_save_target: None,
             max_parallel_downloads: 3,
             close_to_tray: true,
@@ -87,8 +91,14 @@ pub(crate) fn parse_settings_value(v: &Value) -> Settings {
         hdr_output: v["hdr_output"].as_bool().unwrap_or(true),
         android_direct: v["android_direct"].as_bool().unwrap_or(true),
         sub_scale: v["sub_scale"].as_f64().unwrap_or(1.05).clamp(0.6, 2.0),
+        secondary_sub_scale: v["secondary_sub_scale"]
+            .as_f64()
+            .or_else(|| v["sub_scale"].as_f64())
+            .unwrap_or(1.05)
+            .clamp(0.6, 2.0),
         sub_pos: v["sub_pos"].as_i64().unwrap_or(100).clamp(70, 100) as i32,
         sub_bg: v["sub_bg"].as_bool().unwrap_or(false),
+        sub_stack: v["sub_stack"].as_bool().unwrap_or(true),
         auto_next: v["auto_next"].as_bool().unwrap_or(true),
         torrent_killswitch: v["torrent_killswitch"].as_bool().unwrap_or(false),
         torrent_bind_interface: v["torrent_bind_interface"].as_str().map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned),
@@ -153,8 +163,10 @@ pub fn save_settings(settings: &Settings) {
         "hdr_output": settings.hdr_output,
         "android_direct": settings.android_direct,
         "sub_scale": settings.sub_scale.clamp(0.6, 2.0),
+        "secondary_sub_scale": settings.secondary_sub_scale.clamp(0.6, 2.0),
         "sub_pos": settings.sub_pos.clamp(70, 100),
         "sub_bg": settings.sub_bg,
+        "sub_stack": settings.sub_stack,
         "auto_next": settings.auto_next,
         "torrent_killswitch": settings.torrent_killswitch,
         "torrent_bind_interface": settings.torrent_bind_interface,
@@ -185,6 +197,7 @@ pub fn save_settings(settings: &Settings) {
 pub struct TrackPref {
     pub audio_lang: Option<String>,
     pub sub_lang: Option<String>,
+    pub secondary_sub_lang: Option<String>,
     pub sub_off: bool,
 }
 
@@ -198,6 +211,7 @@ fn read_track_prefs_from(path: &std::path::Path) -> HashMap<String, TrackPref> {
         let pref = TrackPref {
             audio_lang: entry["audio"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
             sub_lang: entry["sub"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+            secondary_sub_lang: entry["sub2"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
             sub_off: entry["sub_off"].as_bool().unwrap_or(false),
         };
         (remote_db::canonicalize_track_pref_key(k), pref)
@@ -206,7 +220,7 @@ fn read_track_prefs_from(path: &std::path::Path) -> HashMap<String, TrackPref> {
 
 fn write_track_prefs_json(map: &HashMap<String, TrackPref>) -> String {
     let obj: serde_json::Map<String, Value> = map.iter().map(|(k, p)| {
-        (k.clone(), json!({"audio": p.audio_lang, "sub": p.sub_lang, "sub_off": p.sub_off}))
+        (k.clone(), json!({"audio": p.audio_lang, "sub": p.sub_lang, "sub2": p.secondary_sub_lang, "sub_off": p.sub_off}))
     }).collect();
     Value::Object(obj).to_string()
 }
@@ -621,7 +635,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert(
             format!("series|tt0903747|{CANONICAL_ADDON}"),
-            TrackPref { audio_lang: Some("jpn".into()), sub_lang: Some("eng".into()), sub_off: false },
+            TrackPref { audio_lang: Some("jpn".into()), sub_lang: Some("eng".into()), secondary_sub_lang: None, sub_off: false },
         );
         std::fs::write(&path, write_track_prefs_json(&map)).unwrap();
         assert_eq!(read_track_prefs_from(&path), map);
@@ -632,6 +646,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_track_prefs_from(&path), map);
+        // Dual-subtitle preference roundtrips cleanly too.
+        let mut dual = HashMap::new();
+        dual.insert(
+            format!("series|tt0903747|{CANONICAL_ADDON}"),
+            TrackPref { audio_lang: Some("jpn".into()), sub_lang: Some("jpn".into()), secondary_sub_lang: Some("eng".into()), sub_off: false },
+        );
+        std::fs::write(&path, write_track_prefs_json(&dual)).unwrap();
+        assert_eq!(read_track_prefs_from(&path), dual);
         let _ = std::fs::remove_dir_all(&dir);
 
         let clean = redact_diagnostic(

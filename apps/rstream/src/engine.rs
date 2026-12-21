@@ -38,7 +38,10 @@ impl Fit {
 
 /// One audio or subtitle track as the viewer sees it.
 #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
-pub struct Track { pub id: i64, pub audio: bool, pub label: String, pub selected: bool, pub image: bool, pub styled: bool,
+pub struct Track { pub id: i64, pub audio: bool, pub label: String, pub selected: bool,
+    /// True when this track is selected as the second subtitle (`secondary-sid`).
+    pub secondary: bool,
+    pub image: bool, pub styled: bool,
     /// The track's language tag as the file has it ("ita", "en"), empty when untagged.
     pub lang: String,
     /// Forced subtitles: signs and foreign lines only, not the dialogue.
@@ -83,11 +86,15 @@ pub struct State {
     pub speed: f64,
     pub volume: f64,
     pub muted: bool,
-    /// The current text subtitle, for the Dioxus layer in direct mode.
+    /// The current primary text subtitle (`sub-text`), for HTML caption rendering.
     pub subtitle: String,
+    /// The current secondary text subtitle (`secondary-sub-text`), for dual-subtitle viewing.
+    pub secondary_subtitle: String,
     pub error: Option<String>,
     /// Android: MediaCodec writes straight to the display.
     pub direct: bool,
+    /// True when the WebView caption overlay draws active text subtitles (Android direct mode, or stacked dual subtitles).
+    pub html_captions: bool,
     pub fit: Fit,
     /// Dolby Vision profile of the video track (0: none). Profile 5 has no HDR10 layer.
     pub dv_profile: i64,
@@ -101,16 +108,22 @@ pub struct State {
     pub online_segments: Vec<Segment>,
     /// All chapters from the container, sorted by start time.
     pub chapters: Vec<Chapter>,
-    /// Subtitle timing offset in seconds (positive delays subtitles).
+    /// Primary subtitle timing offset in seconds (positive delays subtitles).
     pub sub_delay: f64,
+    /// Secondary subtitle timing offset in seconds (positive delays secondary subtitles).
+    pub secondary_sub_delay: f64,
     /// Audio timing offset in seconds (positive delays audio).
     pub audio_delay: f64,
-    /// Subtitle scale (0.6..=2.0).
+    /// Primary subtitle scale (0.6..=2.0).
     pub sub_scale: f64,
+    /// Secondary subtitle scale (0.6..=2.0).
+    pub secondary_sub_scale: f64,
     /// Subtitle vertical position percent (70..=100).
     pub sub_pos: i32,
     /// Subtle dark pill behind subtitles.
     pub sub_bg: bool,
+    /// Stack dual subtitles together at the bottom (true) vs bottom + top (false).
+    pub sub_stack: bool,
     /// Container frame rate (0 until known), used for Android TV/tablet refresh-rate matching.
     pub fps: f64,
     /// Active GLSL shader paths currently loaded in mpv (`glsl-shaders`).
@@ -162,6 +175,7 @@ pub struct Live {
     finish: Mutex<Option<Finish>>,
     ready: (Mutex<bool>, Condvar),
     direct_manual: std::sync::atomic::AtomicBool,
+    subs_hidden_for_html: std::sync::atomic::AtomicBool,
 }
 
 /// A session handle for Dioxus props and signals (equal when it is the same session).
@@ -218,6 +232,11 @@ impl Live {
         let _ = self.mpv.set_property("sub-delay", v);
         self.update(|s| { let c = (s.sub_delay - v).abs() > 0.001; s.sub_delay = v; c });
     }
+    pub fn set_secondary_sub_delay(&self, seconds: f64) {
+        let v = (seconds * 100.0).round() / 100.0;
+        let _ = self.mpv.set_property("secondary-sub-delay", v);
+        self.update(|s| { let c = (s.secondary_sub_delay - v).abs() > 0.001; s.secondary_sub_delay = v; c });
+    }
     pub fn set_audio_delay(&self, seconds: f64) {
         let v = (seconds * 100.0).round() / 100.0;
         let _ = self.mpv.set_property("audio-delay", v);
@@ -226,13 +245,39 @@ impl Live {
     pub fn set_sub_scale(&self, scale: f64) {
         let v = ((scale * 20.0).round() / 20.0).clamp(0.6, 2.0);
         let _ = self.mpv.set_property("sub-scale", v);
-        self.update(|s| { let c = (s.sub_scale - v).abs() > 0.001; s.sub_scale = v; c });
+        let mut sec_pos = None;
+        self.update(|s| {
+            let c = (s.sub_scale - v).abs() > 0.001;
+            s.sub_scale = v;
+            sec_pos = Some(secondary_sub_pos_for(s.sub_pos, v, s.sub_stack));
+            c
+        });
+        if let Some(sp) = sec_pos {
+            let _ = self.mpv.set_property("secondary-sub-pos", sp as i64);
+        }
         backend::update_settings(|cfg| cfg.sub_scale = v);
+    }
+    pub fn set_secondary_sub_scale(&self, scale: f64) {
+        let v = ((scale * 20.0).round() / 20.0).clamp(0.6, 2.0);
+        let _ = self.mpv.set_property("secondary-sub-scale", v);
+        self.update(|s| {
+            let c = (s.secondary_sub_scale - v).abs() > 0.001;
+            s.secondary_sub_scale = v;
+            c
+        });
+        backend::update_settings(|cfg| cfg.secondary_sub_scale = v);
     }
     pub fn set_sub_pos(&self, pos: i32) {
         let v = pos.clamp(70, 100);
         let _ = self.mpv.set_property("sub-pos", v as i64);
-        self.update(|s| { let c = s.sub_pos != v; s.sub_pos = v; c });
+        let mut sec_pos = (100 - v).clamp(0, 30);
+        self.update(|s| {
+            let c = s.sub_pos != v;
+            s.sub_pos = v;
+            sec_pos = secondary_sub_pos_for(v, s.sub_scale, s.sub_stack);
+            c
+        });
+        let _ = self.mpv.set_property("secondary-sub-pos", sec_pos as i64);
         backend::update_settings(|cfg| cfg.sub_pos = v);
     }
     pub fn set_sub_bg(&self, on: bool) {
@@ -240,42 +285,211 @@ impl Live {
         self.update(|s| { let c = s.sub_bg != on; s.sub_bg = on; c });
         backend::update_settings(|cfg| cfg.sub_bg = on);
     }
-    pub fn select(&self, audio: bool, id: Option<i64>) {
-        let value = id.map(|i| i.to_string()).unwrap_or_else(|| "no".into());
-        let _ = self.mpv.set_property(if audio { "aid" } else { "sid" }, value.as_str());
-        if !audio { self.fit_subtitles(id); }
+    pub fn set_sub_stack(&self, stack: bool) {
+        let mut hide_mpv = false;
+        let mut sec_pos = 0;
+        self.update(|s| {
+            let next_html = should_use_html_captions(s.direct, stack, &s.tracks);
+            hide_mpv = !s.direct && next_html;
+            sec_pos = secondary_sub_pos_for(s.sub_pos, s.sub_scale, stack);
+            let c = s.sub_stack != stack || s.html_captions != next_html;
+            s.sub_stack = stack;
+            s.html_captions = next_html;
+            c
+        });
+        let _ = self.mpv.set_property("secondary-sub-pos", sec_pos as i64);
+        self.apply_mpv_sub_visibility(hide_mpv);
+        self.fit_active_subtitles();
+        backend::update_settings(|cfg| cfg.sub_stack = stack);
     }
-    /// Add a subtitle file (a local path or a link) as a track and turn it on; returns its track id.
-    /// Blocks while mpv reads the file, so call it off the UI thread.
-    pub fn add_subtitle(&self, file: &str, title: &str, lang: &str) -> anyhow::Result<i64> {
-        self.mpv.command("sub-add", &[file, "select", title, lang]).map_err(|e| anyhow::anyhow!("{e}"))?;
+    pub fn subtitle_pair(&self) -> (Option<i64>, Option<i64>) {
+        let s = self.state();
+        let sid = self
+            .mpv
+            .get_property::<i64>("sid")
+            .ok()
+            .filter(|&i| i > 0)
+            .or_else(|| s.tracks.iter().find(|t| !t.audio && t.selected && !t.secondary).map(|t| t.id));
+        let sid2 = self
+            .mpv
+            .get_property::<i64>("secondary-sid")
+            .ok()
+            .filter(|&i| i > 0)
+            .or_else(|| s.tracks.iter().find(|t| !t.audio && t.selected && t.secondary).map(|t| t.id));
+        (sid, sid2)
+    }
+    pub fn set_subtitle_pair(&self, primary: Option<i64>, secondary: Option<i64>) {
+        let (p, s2) = match (primary, secondary) {
+            (None, Some(s)) => (Some(s), None),
+            (Some(p), Some(s)) if p == s => (Some(p), None),
+            pair => pair,
+        };
+        // Clear secondary-sid first so libmpv never rejects an ID moving between slots (swap/promote).
+        let _ = self.mpv.set_property("secondary-sid", "no");
+        match p {
+            Some(id) => { let _ = self.mpv.set_property("sid", id); }
+            None => { let _ = self.mpv.set_property("sid", "no"); }
+        }
+        if let Some(sec) = s2 {
+            let _ = self.mpv.set_property("secondary-sid", sec);
+        }
         refresh_tracks(self);
-        let id = self.mpv.get_property::<i64>("sid").map_err(|e| anyhow::anyhow!("{e}"))?;
-        self.fit_subtitles(Some(id));
+        self.fit_active_subtitles();
+    }
+    pub fn select(&self, audio: bool, id: Option<i64>) {
+        if audio {
+            let value = id.map(|i| i.to_string()).unwrap_or_else(|| "no".into());
+            let _ = self.mpv.set_property("aid", value.as_str());
+        } else {
+            self.set_subtitle_pair(id, None);
+        }
+    }
+    /// Toggle a subtitle track on/off across up to 2 simultaneous slots (Primary + Secondary).
+    /// Passing `None` turns all active subtitles off.
+    pub fn toggle_subtitle(&self, id: Option<i64>) {
+        let Some(target) = id else {
+            self.set_subtitle_pair(None, None);
+            return;
+        };
+        let (sid, sid2) = self.subtitle_pair();
+        if sid == Some(target) {
+            self.set_subtitle_pair(sid2, None);
+        } else if sid2 == Some(target) {
+            self.set_subtitle_pair(sid, None);
+        } else if sid.is_none() {
+            self.set_subtitle_pair(Some(target), None);
+        } else {
+            self.set_subtitle_pair(sid, Some(target));
+        }
+    }
+    /// Select a second subtitle track alongside the current primary subtitle (if any).
+    pub fn select_secondary_subtitle(&self, id: Option<i64>) {
+        let (sid, _) = self.subtitle_pair();
+        self.set_subtitle_pair(sid, id);
+    }
+    /// Swap Primary (`1`) and Secondary (`2`) subtitles along with their individual sync delays.
+    pub fn swap_subtitles(&self) {
+        if let (Some(a), Some(b)) = self.subtitle_pair() {
+            let s = self.state();
+            let (d1, d2) = (s.sub_delay, s.secondary_sub_delay);
+            self.set_subtitle_pair(Some(b), Some(a));
+            if (d1 - d2).abs() > 0.001 {
+                self.set_sub_delay(d2);
+                self.set_secondary_sub_delay(d1);
+            }
+        }
+    }
+    pub fn active_subtitle_label(&self) -> String {
+        let s = self.state();
+        let mut active: Vec<&Track> = s.tracks.iter().filter(|t| !t.audio && t.selected).collect();
+        active.sort_by_key(|t| t.secondary);
+        if active.is_empty() {
+            "Off".into()
+        } else {
+            active.iter().map(|t| t.label.as_str()).collect::<Vec<_>>().join(" + ")
+        }
+    }
+    /// Add a subtitle file as a track and enable it (as primary if none is active, else as secondary
+    /// alongside the active primary subtitle); returns its track id. Call off the UI thread.
+    pub fn add_subtitle(&self, file: &str, title: &str, lang: &str) -> anyhow::Result<i64> {
+        let before_raw: String = self.mpv.get_property("track-list").unwrap_or_default();
+        let before_list: Vec<serde_json::Value> = serde_json::from_str(&before_raw).unwrap_or_default();
+        if let Some(existing) = before_list.iter().find_map(|t| {
+            (t["type"].as_str() == Some("sub") && t["external-filename"].as_str() == Some(file))
+                .then(|| t["id"].as_i64())
+                .flatten()
+        }) {
+            let (sid, sid2) = self.subtitle_pair();
+            if sid != Some(existing) && sid2 != Some(existing) {
+                if sid.is_none() {
+                    self.set_subtitle_pair(Some(existing), None);
+                } else {
+                    self.set_subtitle_pair(sid, Some(existing));
+                }
+            }
+            return Ok(existing);
+        }
+        let known_ids: std::collections::HashSet<i64> = before_list
+            .iter()
+            .filter(|t| t["type"].as_str() == Some("sub"))
+            .filter_map(|t| t["id"].as_i64())
+            .collect();
+        self.mpv.command("sub-add", &[file, "auto", title, lang]).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let after_raw: String = self.mpv.get_property("track-list").unwrap_or_default();
+        let after_list: Vec<serde_json::Value> = serde_json::from_str(&after_raw).unwrap_or_default();
+        let id = after_list
+            .iter()
+            .filter(|t| t["type"].as_str() == Some("sub"))
+            .filter_map(|t| t["id"].as_i64())
+            .find(|i| !known_ids.contains(i))
+            .or_else(|| {
+                after_list
+                    .iter()
+                    .filter(|t| t["type"].as_str() == Some("sub"))
+                    .filter_map(|t| t["id"].as_i64())
+                    .max()
+            })
+            .ok_or_else(|| anyhow::anyhow!("added subtitle track not found"))?;
+        let (sid, _) = self.subtitle_pair();
+        if sid.is_none() {
+            self.set_subtitle_pair(Some(id), None);
+        } else if sid != Some(id) {
+            self.set_subtitle_pair(sid, Some(id));
+        } else {
+            refresh_tracks(self);
+        }
         Ok(id)
     }
-    /// The next audio track, or the next subtitle track then off; returns what is on now.
+    /// The next audio track, or the next primary subtitle track then off; returns what is on now.
     pub fn cycle_track(&self, audio: bool) -> String {
         let s = self.state();
         let list: Vec<&Track> = s.tracks.iter().filter(|t| t.audio == audio).collect();
-        let at = list.iter().position(|t| t.selected);
-        // Subtitles cycle through "off" after the last track; audio wraps around.
-        let next = match at { Some(i) if i + 1 < list.len() => Some(list[i + 1]), Some(_) if !audio => None, _ => list.first().copied() };
-        self.select(audio, next.map(|t| t.id));
-        next.map(|t| t.label.clone()).unwrap_or_else(|| "Off".into())
+        if audio {
+            let at = list.iter().position(|t| t.selected);
+            let next = match at { Some(i) if i + 1 < list.len() => Some(list[i + 1]), _ => list.first().copied() };
+            self.select(true, next.map(|t| t.id));
+            return next.map(|t| t.label.clone()).unwrap_or_else(|| "Off".into());
+        }
+        let sid2 = list.iter().find(|t| t.selected && t.secondary).map(|t| t.id);
+        let at = list.iter().position(|t| t.selected && !t.secondary);
+        let start = match at { Some(i) => i + 1, None => 0 };
+        let next = if at.is_some() && start >= list.len() {
+            None
+        } else {
+            list.get(start..).into_iter().flatten().copied().find(|t| Some(t.id) != sid2)
+        };
+        match next {
+            Some(t) => self.set_subtitle_pair(Some(t.id), sid2),
+            None => self.set_subtitle_pair(None, None),
+        }
+        self.active_subtitle_label()
     }
     pub fn seek_percent(&self, percent: f64) {
         let d = self.state().duration;
         if d > 0.0 { self.seek_to(d * percent / 100.0); }
     }
     /// Subtitles mpv must draw itself leave the direct path unless the viewer explicitly chose an output mode:
-    /// image subtitles (PGS, DVD) always, styled ASS when the picture is SDR (on HDR the HDR wins, and the text is drawn plainly).
+    /// image subtitles (PGS, DVD) always, styled ASS when the picture is SDR and mpv is drawing them.
     fn fit_subtitles(&self, id: Option<i64>) {
+        if id.is_some() { self.fit_active_subtitles(); }
+    }
+    fn fit_active_subtitles(&self) {
         if self.direct_manual.load(std::sync::atomic::Ordering::Relaxed) { return; }
         let s = self.state();
         if !s.direct { return; }
         let hdr = matches!(s.transfer.as_str(), "pq" | "hlg") || s.dv_profile > 0;
-        if s.tracks.iter().any(|t| !t.audio && Some(t.id) == id && (t.image || (t.styled && !hdr))) { self.set_direct(false); }
+        let active: Vec<&Track> = s.tracks.iter().filter(|t| !t.audio && t.selected).collect();
+        if active.iter().any(|t| t.image || (t.styled && !hdr)) {
+            self.set_direct(false);
+        }
+    }
+    fn apply_mpv_sub_visibility(&self, hide_in_mpv: bool) {
+        let prev = self.subs_hidden_for_html.swap(hide_in_mpv, std::sync::atomic::Ordering::Relaxed);
+        if prev != hide_in_mpv {
+            let vis = if hide_in_mpv { "no" } else { "yes" };
+            let _ = self.mpv.set_property("sub-visibility", vis);
+            let _ = self.mpv.set_property("secondary-sub-visibility", vis);
+        }
     }
     pub fn set_fit(&self, fit: Fit) {
         self.update(|s| { let changed = s.fit != fit; s.fit = fit; changed });
@@ -289,11 +503,15 @@ impl Live {
     pub fn set_direct(&self, direct: bool) {
         if !cfg!(target_os = "android") || self.state().direct == direct { return; }
         let loaded = self.state().loaded;
+        let mut hide_mpv = false;
         self.update(|s| {
             s.direct = direct;
+            s.html_captions = should_use_html_captions(direct, s.sub_stack, &s.tracks);
+            hide_mpv = !direct && s.html_captions;
             if !direct { s.hwdec = "no".into(); }
             true
         });
+        self.apply_mpv_sub_visibility(hide_mpv);
         // Tear down both vd_lavc (AMediaCodec holds NATIVE_WINDOW_API_MEDIA) and the active VO
         // (vo=gpu holds NATIVE_WINDOW_API_EGL) before reconnecting Android's single-producer Surface.
         let vid = if loaded { self.mpv.get_property::<i64>("vid").ok().filter(|&v| v > 0) } else { None };
@@ -312,7 +530,14 @@ impl Live {
     /// Dolby Vision profile 5 without a Dolby Vision panel: the RPU that rebuilds its colours only
     /// survives FFmpeg's own decoder, so mpv decodes on the CPU and reshapes on the GPU.
     pub fn render_dolby_vision(&self) {
-        self.update(|s| { s.direct = false; true });
+        let mut hide_mpv = false;
+        self.update(|s| {
+            s.direct = false;
+            s.html_captions = should_use_html_captions(false, s.sub_stack, &s.tracks);
+            hide_mpv = s.html_captions;
+            true
+        });
+        self.apply_mpv_sub_visibility(hide_mpv);
         let _ = self.mpv.set_property("hwdec", "no");
         let _ = self.mpv.set_property("vo", if cfg!(any(target_os = "android", target_os = "windows")) { "gpu-next" } else { "libmpv" });
     }
@@ -405,11 +630,16 @@ pub fn start(req: PlayRequest, events: UnboundedSender<PlayerEvent>, stop: Playe
     let direct_manual = std::sync::atomic::AtomicBool::new(cfg!(target_os = "android") && (!cfg.android_direct || sw_forced));
     let (state, _) = watch::channel(State {
         speed: 1.0, volume: 100.0, direct,
-        sub_scale: cfg.sub_scale, sub_pos: cfg.sub_pos, sub_bg: cfg.sub_bg,
+        sub_scale: cfg.sub_scale, secondary_sub_scale: cfg.secondary_sub_scale,
+        sub_pos: cfg.sub_pos, sub_bg: cfg.sub_bg, sub_stack: cfg.sub_stack,
         active_shaders,
         ..Default::default()
     });
-    let live = Arc::new(Live { mpv: OwnedMpv::new(mpv), request: req, screen, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual });
+    let live = Arc::new(Live {
+        mpv: OwnedMpv::new(mpv), request: req, screen, state,
+        finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()),
+        direct_manual, subs_hidden_for_html: std::sync::atomic::AtomicBool::new(false),
+    });
     if let Ok(mut a) = ACTIVE.lock() { *a = Some(live.clone()); }
     let _ = events.send(PlayerEvent::Attached(LiveRef(live.clone())));
     std::thread::Builder::new().name("rstream-engine".into()).spawn(move || run(live, events, stop))?;
@@ -457,11 +687,18 @@ fn create(req: &PlayRequest, direct: bool, cfg: &backend::Settings, parsed: &rst
         // subtitles in your language, or a download. Starting with none avoids a flash of a
         // container-default subtitle before that runs.
         o.set_property("sid", "no")?;
+        let _ = o.set_property("secondary-sid", "no");
+        let _ = o.set_property("sub-ass-override", "scale");
+        // mpv defaults secondary-sub-ass-override to "strip"; "scale" keeps full ASS styling on
+        // the second subtitle track too while still honouring secondary-sub-scale & secondary-sub-pos.
+        let _ = o.set_property("secondary-sub-ass-override", "scale");
         o.set_property("sub-font", "sans-serif")?;
         o.set_property("sub-color", "#F2EFEA")?;
         o.set_property("sub-border-color", "#DD000000")?;
         o.set_property("sub-scale", cfg.sub_scale)?;
+        let _ = o.set_property("secondary-sub-scale", cfg.secondary_sub_scale);
         let _ = o.set_property("sub-pos", cfg.sub_pos as i64);
+        let _ = o.set_property("secondary-sub-pos", secondary_sub_pos_for(cfg.sub_pos, cfg.sub_scale, cfg.sub_stack) as i64);
         if cfg.sub_bg { let _ = o.set_property("sub-back-color", "#A8000000"); }
         if req.start_ms > 0 { o.set_property("start", format!("+{}", req.start_ms as f64 / 1000.0).as_str())?; }
         // Certificates are checked everywhere (mpv's default is not to): Android with mpv-android's CA
@@ -563,15 +800,16 @@ fn add_headers(mpv: &Mpv, headers: &[(String, String)]) -> anyhow::Result<()> {
     Ok(())
 }
 
-const OBSERVED: [(&str, Format); 22] = [
+const OBSERVED: [(&str, Format); 25] = [
     ("chapter-list", Format::String),
     ("frame-drop-count", Format::Int64),
     ("time-pos", Format::Double), ("duration", Format::Double), ("demuxer-cache-time", Format::Double),
     ("pause", Format::Flag), ("paused-for-cache", Format::Flag), ("seeking", Format::Flag), ("eof-reached", Format::Flag),
-    ("speed", Format::Double), ("volume", Format::Double), ("mute", Format::Flag), ("sub-text", Format::String),
-    ("sub-delay", Format::Double), ("audio-delay", Format::Double),
+    ("speed", Format::Double), ("volume", Format::Double), ("mute", Format::Flag),
+    ("sub-text", Format::String), ("secondary-sub-text", Format::String),
+    ("sub-delay", Format::Double), ("secondary-sub-delay", Format::Double), ("audio-delay", Format::Double),
     ("hwdec-current", Format::String), ("video-format", Format::String), ("track-list", Format::String),
-    ("aid", Format::String), ("sid", Format::String), ("core-idle", Format::Flag),
+    ("aid", Format::String), ("sid", Format::String), ("secondary-sid", Format::String), ("core-idle", Format::Flag),
     ("glsl-shaders", Format::String),
 ];
 
@@ -755,13 +993,16 @@ fn run(live: Arc<Live>, events: UnboundedSender<PlayerEvent>, stop: PlayerHandle
                 ("volume", PropertyData::Double(v)) => live.update(|s| { s.volume = v; true }),
                 ("mute", PropertyData::Flag(v)) => live.update(|s| { s.muted = v; true }),
                 ("sub-delay", PropertyData::Double(v)) => live.update(|s| { let c = (s.sub_delay - v).abs() > 0.001; s.sub_delay = v; c }),
+                ("secondary-sub-delay", PropertyData::Double(v)) => live.update(|s| { let c = (s.secondary_sub_delay - v).abs() > 0.001; s.secondary_sub_delay = v; c }),
                 ("audio-delay", PropertyData::Double(v)) => live.update(|s| { let c = (s.audio_delay - v).abs() > 0.001; s.audio_delay = v; c }),
                 ("sub-text", PropertyData::Str(t)) => { let t = t.to_owned(); live.update(|s| { let c = s.subtitle != t; s.subtitle = t; c }) }
                 ("sub-text", PropertyData::None) => live.update(|s| { let c = !s.subtitle.is_empty(); s.subtitle.clear(); c }),
+                ("secondary-sub-text", PropertyData::Str(t)) => { let t = t.to_owned(); live.update(|s| { let c = s.secondary_subtitle != t; s.secondary_subtitle = t; c }) }
+                ("secondary-sub-text", PropertyData::None) => live.update(|s| { let c = !s.secondary_subtitle.is_empty(); s.secondary_subtitle.clear(); c }),
                 ("hwdec-current", PropertyData::Str(t)) => { let t = t.to_owned(); live.update(|s| { let c = s.hwdec != t; s.hwdec = t; c }) }
                 ("hwdec-current", PropertyData::None) => live.update(|s| { let c = !s.hwdec.is_empty(); s.hwdec.clear(); c }),
                 ("track-list", PropertyData::Str(j)) => refresh_tracks_from_json(&live, j),
-                ("track-list" | "aid" | "sid", _) => refresh_tracks(&live),
+                ("track-list" | "aid" | "sid" | "secondary-sid", _) => refresh_tracks(&live),
                 ("glsl-shaders", _) => live.sync_shaders_from_mpv(),
                 _ => {}
             },
@@ -788,6 +1029,28 @@ fn run(live: Arc<Live>, events: UnboundedSender<PlayerEvent>, stop: PlayerHandle
     });
 }
 
+/// Secondary subtitle position in libmpv:
+/// - Stacked (`sub_stack == true`): bottom-aligned (`> 50` in mpv) right above primary so ASS
+///   tracks keep full libass formatting without colliding, even on two-line cues.
+/// - Top & bottom (`sub_stack == false`): top-aligned symmetrically to `sub_pos`.
+fn secondary_sub_pos_for(sub_pos: i32, sub_scale: f64, sub_stack: bool) -> i32 {
+    if sub_stack {
+        let gap = (6.0 + 14.0 * sub_scale.clamp(0.6, 2.0)).round() as i32;
+        (sub_pos - gap).clamp(52, 90)
+    } else {
+        (100 - sub_pos).clamp(0, 30)
+    }
+}
+
+fn should_use_html_captions(direct: bool, sub_stack: bool, tracks: &[Track]) -> bool {
+    let active: Vec<&Track> = tracks.iter().filter(|t| !t.audio && t.selected).collect();
+    if active.is_empty() { return false; }
+    if direct { return active.iter().any(|t| !t.image); }
+    // When either or both active tracks are ASS/SSA (`styled`) or bitmap (`image`), keep libmpv's
+    // native libass renderer active so full ASS fonts, colours, outlines, and typesetting survive!
+    sub_stack && active.len() >= 2 && active.iter().all(|t| !t.image && !t.styled)
+}
+
 fn refresh_tracks(live: &Live) {
     let json: String = live.mpv.get_property("track-list").unwrap_or_default();
     refresh_tracks_from_json(live, &json);
@@ -797,7 +1060,32 @@ fn refresh_tracks_from_json(live: &Live, json: &str) {
     let list: Vec<serde_json::Value> = serde_json::from_str(json).unwrap_or_default();
     let tracks = parse_tracks_list(&list);
     let dv = dv_profile_list(&list);
-    live.update(|s| { let c = s.tracks != tracks || s.dv_profile != dv; s.tracks = tracks; s.dv_profile = dv; c });
+    let has_primary = tracks.iter().any(|t| !t.audio && t.selected && !t.secondary);
+    let has_secondary = tracks.iter().any(|t| !t.audio && t.selected && t.secondary);
+    let cur_p = if has_primary { live.mpv.get_property::<String>("sub-text").ok() } else { None };
+    let cur_s = if has_secondary { live.mpv.get_property::<String>("secondary-sub-text").ok() } else { None };
+    let mut hide_mpv = false;
+    live.update(|s| {
+        let next_html = should_use_html_captions(s.direct, s.sub_stack, &tracks);
+        hide_mpv = !s.direct && next_html;
+        let mut text_changed = false;
+        if !has_primary {
+            if !s.subtitle.is_empty() { s.subtitle.clear(); text_changed = true; }
+        } else if let Some(tp) = cur_p {
+            if s.subtitle != tp { s.subtitle = tp; text_changed = true; }
+        }
+        if !has_secondary {
+            if !s.secondary_subtitle.is_empty() { s.secondary_subtitle.clear(); text_changed = true; }
+        } else if let Some(ts) = cur_s {
+            if s.secondary_subtitle != ts { s.secondary_subtitle = ts; text_changed = true; }
+        }
+        let c = s.tracks != tracks || s.dv_profile != dv || s.html_captions != next_html || text_changed;
+        s.tracks = tracks;
+        s.dv_profile = dv;
+        s.html_captions = next_html;
+        c
+    });
+    live.apply_mpv_sub_visibility(hide_mpv);
 }
 
 /// All chapters from mpv's `chapter-list` (JSON), sorted chronologically with sensible fallback names.
@@ -890,7 +1178,9 @@ fn parse_tracks_list(list: &[serde_json::Value]) -> Vec<Track> {
         if t["external"].as_bool() == Some(true) { parts.push("External".into()); }
         let image = t["image"].as_bool().unwrap_or(matches!(codec, "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle"));
         let styled = matches!(codec, "ass" | "ssa");
-        Some(Track { id, audio, label: if parts.is_empty() { format!("Track {id}") } else { parts.join(", ") }, selected: t["selected"].as_bool() == Some(true), image, styled,
+        let selected = t["selected"].as_bool() == Some(true);
+        let secondary = !audio && selected && t["main-selection"].as_i64() == Some(1);
+        Some(Track { id, audio, label: if parts.is_empty() { format!("Track {id}") } else { parts.join(", ") }, selected, secondary, image, styled,
             // "und" (undetermined), "mul" (several), "zxx" (no speech) say nothing about the language.
             lang: t["lang"].as_str().map(str::trim).filter(|l| !["und", "mul", "zxx", "mis"].contains(&l.to_lowercase().as_str())).unwrap_or_default().to_owned(),
             forced: t["forced"].as_bool() == Some(true) || title.to_lowercase().contains("forced") })
@@ -1172,7 +1462,7 @@ mod tests {
         ensure_c_numeric_locale();
         let mpv = Mpv::with_initializer(|o| { o.set_property("config", false)?; o.set_property("vo", "null")?; o.set_property("ao", "null")?; Ok(()) }).unwrap();
         let (state, _) = watch::channel(State::default());
-        let live = Arc::new(Live { mpv: OwnedMpv::new(mpv), request: PlayRequest::default(), screen: None, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual: std::sync::atomic::AtomicBool::new(false) });
+        let live = Arc::new(Live { mpv: OwnedMpv::new(mpv), request: PlayRequest::default(), screen: None, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual: std::sync::atomic::AtomicBool::new(false), subs_hidden_for_html: std::sync::atomic::AtomicBool::new(false) });
         let stop = PlayerHandle::default();
         let live2 = live.clone();
         std::thread::spawn(move || {
@@ -1205,7 +1495,7 @@ mod tests {
             "/tmp/rstream-mpv-shader-test/shaders/b.glsl".to_string(),
         ]);
         let (state, _) = watch::channel(State { active_shaders: active, ..Default::default() });
-        let live = Live { mpv: OwnedMpv::new(mpv), request: PlayRequest::default(), screen: None, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual: std::sync::atomic::AtomicBool::new(false) };
+        let live = Live { mpv: OwnedMpv::new(mpv), request: PlayRequest::default(), screen: None, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual: std::sync::atomic::AtomicBool::new(false), subs_hidden_for_html: std::sync::atomic::AtomicBool::new(false) };
         assert!(!live.toggle_shader(std::path::Path::new("/tmp/rstream-mpv-shader-test/shaders/a.glsl")).unwrap());
         assert_eq!(live.state().active_shaders, vec!["/tmp/rstream-mpv-shader-test/shaders/b.glsl".to_string()]);
         assert!(live.toggle_shader(std::path::Path::new("/tmp/rstream-mpv-shader-test/shaders/c.glsl")).unwrap());
@@ -1225,7 +1515,7 @@ mod tests {
         let mpv = Mpv::with_initializer(|o| { o.set_property("config", false)?; o.set_property("vo", "null")?; o.set_property("ao", "null")?; Ok(()) }).unwrap();
         let ass_track = Track { id: 1, audio: false, selected: true, styled: true, label: "English, ASS".into(), ..Default::default() };
         let (state, _) = watch::channel(State { direct: true, transfer: "bt.1886".into(), tracks: vec![ass_track], ..Default::default() });
-        let live = Live { mpv: OwnedMpv::new(mpv), request: PlayRequest::default(), screen: None, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual: std::sync::atomic::AtomicBool::new(true) };
+        let live = Live { mpv: OwnedMpv::new(mpv), request: PlayRequest::default(), screen: None, state, finish: Mutex::new(None), ready: (Mutex::new(false), Condvar::new()), direct_manual: std::sync::atomic::AtomicBool::new(true), subs_hidden_for_html: std::sync::atomic::AtomicBool::new(false) };
         live.fit_subtitles(Some(1));
         assert!(live.state().direct, "manual output selection must not be overridden by fit_subtitles");
     }
@@ -1251,10 +1541,113 @@ mod tests {
                 finish: Mutex::new(None),
                 ready: (Mutex::new(false), Condvar::new()),
                 direct_manual: std::sync::atomic::AtomicBool::new(false),
+                subs_hidden_for_html: std::sync::atomic::AtomicBool::new(false),
             });
             let t0 = Instant::now();
             drop(live);
             assert!(t0.elapsed() < Duration::from_millis(250));
         });
+    }
+
+    /// Against the real libmpv: toggling, swapping, promoting, and stacking two simultaneous
+    /// subtitle tracks works end-to-end without libmpv slot collisions.
+    #[test]
+    fn dual_subtitles_toggle_promote_swap_and_stack_cleanly() {
+        ensure_c_numeric_locale();
+        let dir = std::env::temp_dir().join(format!("rstream-dual-subs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s1 = dir.join("en.srt");
+        let s2 = dir.join("ja.srt");
+        let s3 = dir.join("es.srt");
+        let ass = dir.join("anime.ass");
+        for (p, line) in [(&s1, "Hello"), (&s2, "こんにちは"), (&s3, "Hola")] {
+            std::fs::write(p, format!("1\n00:00:00,000 --> 00:00:05,000\n{line}\n")).unwrap();
+        }
+        std::fs::write(
+            &ass,
+            "[Script Info]\nScriptType: v4.00+\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,sans-serif,48,&H0055CCFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,20,20,20,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,Styled anime line\n",
+        ).unwrap();
+        let clip = dir.join("clip.mp4");
+        std::fs::write(&clip, include_bytes!("../assets/selftest.mp4")).unwrap();
+
+        let mpv = Mpv::with_initializer(|o| {
+            o.set_property("config", false)?;
+            o.set_property("vo", "null")?;
+            o.set_property("ao", "null")?;
+            o.set_property("pause", true)?;
+            o.set_property("sid", "no")?;
+            o.set_property("secondary-sid", "no")?;
+            o.set_property("sub-ass-override", "scale")?;
+            o.set_property("secondary-sub-ass-override", "scale")?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(mpv.get_property::<String>("secondary-sub-ass-override").unwrap(), "scale");
+        mpv.command("loadfile", &[clip.to_str().unwrap(), "replace"]).unwrap();
+        for _ in 0..40 {
+            if matches!(mpv.wait_event(0.1), Some(Ok(Event::FileLoaded))) { break; }
+        }
+        let (state, _) = watch::channel(State { sub_scale: 1.05, secondary_sub_scale: 0.95, sub_pos: 100, sub_stack: true, ..Default::default() });
+        let live = Live {
+            mpv: OwnedMpv::new(mpv), request: PlayRequest::default(), screen: None, state,
+            finish: Mutex::new(None), ready: (Mutex::new(true), Condvar::new()),
+            direct_manual: std::sync::atomic::AtomicBool::new(false),
+            subs_hidden_for_html: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        let id1 = live.add_subtitle(s1.to_str().unwrap(), "English", "eng").unwrap();
+        assert_eq!(live.subtitle_pair(), (Some(id1), None));
+        assert!(!live.state().html_captions, "single desktop subtitle stays on mpv native renderer");
+
+        // Adding a second online/external subtitle keeps primary and activates secondary!
+        let id2 = live.add_subtitle(s2.to_str().unwrap(), "Japanese", "jpn").unwrap();
+        assert_eq!(live.subtitle_pair(), (Some(id1), Some(id2)));
+        assert!(live.state().html_captions, "stacked dual text subtitles use WebView overlay and hide mpv libass");
+        assert_eq!(live.mpv.get_property::<bool>("sub-visibility").unwrap(), false);
+        assert_eq!(live.mpv.get_property::<bool>("secondary-sub-visibility").unwrap(), false);
+
+        // Switching to Top + Bottom restores mpv's native dual renderer.
+        live.update(|s| { s.sub_stack = false; s.html_captions = should_use_html_captions(s.direct, false, &s.tracks); true });
+        live.apply_mpv_sub_visibility(false);
+        assert_eq!(live.mpv.get_property::<bool>("sub-visibility").unwrap(), true);
+        assert_eq!(live.mpv.get_property::<bool>("secondary-sub-visibility").unwrap(), true);
+
+        // Swap exchanges primary & secondary without slot conflict and carries individual sync delays.
+        live.set_sub_delay(0.25);
+        live.set_secondary_sub_delay(-0.5);
+        live.swap_subtitles();
+        assert_eq!(live.subtitle_pair(), (Some(id2), Some(id1)));
+        assert!((live.state().sub_delay - -0.5).abs() < 0.001);
+        assert!((live.state().secondary_sub_delay - 0.25).abs() < 0.001);
+
+        // Toggling primary off promotes secondary cleanly into primary slot 1.
+        live.toggle_subtitle(Some(id2));
+        assert_eq!(live.subtitle_pair(), (Some(id1), None));
+
+        // Toggling a 2nd and then a 3rd track replaces slot 2 while keeping slot 1 anchored.
+        let id3 = live.add_subtitle(s3.to_str().unwrap(), "Spanish", "spa").unwrap();
+        assert_eq!(live.subtitle_pair(), (Some(id1), Some(id3)));
+        live.toggle_subtitle(Some(id2));
+        assert_eq!(live.subtitle_pair(), (Some(id1), Some(id2)));
+
+        // Independent Sub 1 and Sub 2 sizes update mpv separately without clobbering each other.
+        live.mpv.set_property("sub-scale", 1.3).unwrap();
+        live.mpv.set_property("secondary-sub-scale", 0.85).unwrap();
+        assert!((live.mpv.get_property::<f64>("sub-scale").unwrap() - 1.3).abs() < 0.001);
+        assert!((live.mpv.get_property::<f64>("secondary-sub-scale").unwrap() - 0.85).abs() < 0.001);
+
+        // When one (or both) active tracks is ASS, libmpv's native libass stays visible even in
+        // Stacked mode so neither ASS track loses its formatting!
+        live.update(|s| { s.sub_stack = true; true });
+        let id_ass = live.add_subtitle(ass.to_str().unwrap(), "Anime ASS", "jpn").unwrap();
+        assert_eq!(live.subtitle_pair(), (Some(id1), Some(id_ass)));
+        assert!(!live.state().html_captions, "ASS track keeps native libass rendering in Stacked mode");
+        assert_eq!(live.mpv.get_property::<bool>("sub-visibility").unwrap(), true);
+        assert_eq!(live.mpv.get_property::<bool>("secondary-sub-visibility").unwrap(), true);
+
+        // Off clears both slots.
+        live.toggle_subtitle(None);
+        assert_eq!(live.subtitle_pair(), (None, None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

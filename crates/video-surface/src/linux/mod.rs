@@ -226,6 +226,8 @@ mod glarea {
                 let area = gtk::GLArea::new();
                 area.set_auto_render(false);
                 area.set_has_alpha(false);
+                area.set_can_focus(false);
+                area.set_sensitive(false);
                 area.set_hexpand(true);
                 area.set_vexpand(true);
                 overlay.add(&area);
@@ -250,6 +252,8 @@ mod glarea {
             let area = gtk::GLArea::new();
             area.set_auto_render(false);
             area.set_has_alpha(false);
+            area.set_can_focus(false);
+            area.set_sensitive(false);
             area.set_hexpand(true);
             area.set_vexpand(true);
             let overlay = gtk::Overlay::new();
