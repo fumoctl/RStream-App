@@ -12,7 +12,7 @@
   outputs = { self, nixpkgs, fenix }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
-      version = "0.2.2";
+      version = "0.3.0";
 
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system:
         let
