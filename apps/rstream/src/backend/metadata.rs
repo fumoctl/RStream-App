@@ -112,7 +112,11 @@ pub(super) fn merge_meta(mut meta: Value, bp: Option<&Value>) -> Value {
         Some(videos) => for e in videos {
             if let Some(b) = episodes.get(&s(e, "id")) {
                 for key in ["title", "thumbnail", "overview"] {
-                    if let Some(v) = b.get(key).filter(|v| filled(v)) { e[key] = v.clone(); }
+                    let keep_own = filled(&e[key])
+                        && !(key == "thumbnail" && s(e, "thumbnail").contains("metahub.space"));
+                    if !keep_own {
+                        if let Some(v) = b.get(key).filter(|v| filled(v)) { e[key] = v.clone(); }
+                    }
                 }
             }
         },
@@ -228,7 +232,7 @@ pub struct Artwork {
     pub genres: Vec<String>,
     pub backdrop: Option<String>,
     /// True only when `backdrop` comes from a verified textless / ad-free tier (e.g. TMDB
-    /// `iso_639_1: null`, which bans streaming-service watermarks like Netflix/Prime Video).
+    /// `iso_639_1: null`, which excludes third-party promotional watermarks).
     pub backdrop_clean: bool,
     pub logo: Option<String>, pub poster: Option<String>,
     /// TMDB's YouTube trailers and teasers (video keys), best first: alternatives for regions
@@ -366,8 +370,8 @@ pub(super) fn best_image(list: &Value, languages: &[Option<&str>]) -> Option<Str
 
 /// TMDB artwork and production details for a title; cached for the session. Returns None when no
 /// TMDB API key is configured. Used strictly as fallback / gap-filler behind free keyless sources,
-/// except for guaranteed textless (`iso_639_1: null`) backdrops which prevent streaming-service
-/// ("Netflix" / "Prime Video") promotional banners.
+/// except for guaranteed textless (`iso_639_1: null`) backdrops which prevent network
+/// promotional banners.
 pub async fn tmdb_artwork(m: &Media) -> Option<Artwork> {
     if !tmdb_ready() { return None; }
     let imdb = imdb_of(m);
@@ -393,7 +397,7 @@ pub async fn tmdb_artwork(m: &Media) -> Option<Artwork> {
     // The production's own videos first: official trailers, then official teasers, then the rest.
     videos.sort_by_key(|v| std::cmp::Reverse((v["official"].as_bool().unwrap_or(false), v["type"] == "Trailer", v["iso_639_1"] == "en", v["size"].as_i64().unwrap_or(0))));
     let trailers: Vec<String> = videos.iter().filter_map(|v| v["key"].as_str().map(str::to_owned)).collect();
-    // Strict textless (`iso_639_1: null`) backdrop first — guaranteed free of Netflix/Prime banners.
+    // Strict textless (`iso_639_1: null`) backdrop first — guaranteed free of promotional banners.
     // Use w1280 (7x smaller than 4K original, 9x less GPU texture memory) for fast cold starts and
     // 120fps WebView hero animations while staying razor-sharp on tablets and desktops.
     let textless = best_image(&images["backdrops"], &[None]);
@@ -420,7 +424,7 @@ pub async fn tmdb_artwork(m: &Media) -> Option<Artwork> {
 /// Free-first artwork for a title across the whole app (Home, Library, Picks, Related):
 /// BetterPosters (and TVmaze untouched originals for series) come first; when a TMDB API key is
 /// configured, TMDB runs in parallel and fills ONLY what free sources lack — plus guaranteed
-/// textless (`iso_639_1: null`) backdrops that eliminate Netflix/Prime Video promotional banners.
+/// textless (`iso_639_1: null`) backdrops that eliminate third-party promotional banners.
 pub async fn artwork(m: &Media) -> Option<Artwork> {
     let (bp, tmdb) = tokio::join!(bp_artwork(m), tmdb_artwork(m));
     let free = match bp {
@@ -510,7 +514,7 @@ pub(super) fn tvmaze_genres(s: &Value) -> Vec<String> {
 pub(super) async fn tmdb_by_name(m: &Media) -> Option<(&'static str, i64)> {
     let v = tmdb("search/multi".into(), vec![("query", m.name.clone()), ("include_adult", "false".into())]).await?;
     let year = m.first_year();
-    let want_tv = m.kind != "movie";
+    let want_tv = !is_film_kind(&m.kind);
     let mut fits: Vec<(&'static str, i64, bool)> = v["results"].as_array().into_iter().flatten().filter_map(|r| {
         let kind = match r["media_type"].as_str()? { "movie" => "movie", "tv" => "tv", _ => return None };
         let date = r["release_date"].as_str().or(r["first_air_date"].as_str()).unwrap_or_default();

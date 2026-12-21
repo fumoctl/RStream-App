@@ -26,7 +26,7 @@ async fn streams_targets_respects_type_prefix_and_optional_addon_url() {
     let core = data.core();
 
     let imdb_targets = core
-        .execute(json!({"op":"streams_targets","type":"movie","id":"tt0133093"}))
+        .execute(json!({"op":"streams_targets","type":"movie","id":"tt0000001"}))
         .await
         .unwrap();
     assert_eq!(
@@ -35,7 +35,7 @@ async fn streams_targets_respects_type_prefix_and_optional_addon_url() {
     );
 
     let anime_targets = core
-        .execute(json!({"op":"streams_targets","type":"anime","id":"kitsu:123:1"}))
+        .execute(json!({"op":"streams_targets","type":"anime","id":"kitsu:100:1"}))
         .await
         .unwrap();
     assert_eq!(
@@ -44,7 +44,7 @@ async fn streams_targets_respects_type_prefix_and_optional_addon_url() {
     );
 
     let scoped = core
-        .execute(json!({"op":"streams_targets","type":"movie","id":"tt0133093","addon_url":b}))
+        .execute(json!({"op":"streams_targets","type":"movie","id":"tt0000001","addon_url":b}))
         .await
         .unwrap();
     assert_eq!(scoped["targets"], json!([]));

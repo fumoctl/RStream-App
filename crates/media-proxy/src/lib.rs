@@ -335,16 +335,15 @@ fn provider_status_clip(url: &Url) -> Option<&'static str> {
     {
         return None;
     }
-    if stem.contains("download") || stem.contains("queue") || stem.contains("caching") {
+    if stem.contains("download") || stem.contains("queue") {
         return Some("downloading");
     }
-    const FAILED: [&str; 10] = [
+    const FAILED: [&str; 9] = [
         "fail",
         "error",
         "limit",
         "expired",
         "cancel",
-        "infring",
         "unavailable",
         "not_found",
         "too_big",

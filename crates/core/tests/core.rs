@@ -1291,7 +1291,7 @@ async fn removing_an_addon_keeps_its_neighbours_cache() {
     for key in [
         "https://host.test/catalog/movie/top.json?key=a",
         "https://host.test/catalog/movie/top.json?key=b",
-        "https://host.test/sort=x|rd=K/catalog/movie/top.json",
+        "https://host.test/sort=x|opt=K/catalog/movie/top.json",
         "https://other.test/catalog/movie/top.json?key=a",
     ] {
         db.execute(
@@ -1317,7 +1317,7 @@ async fn removing_an_addon_keeps_its_neighbours_cache() {
         left,
         [
             "https://host.test/catalog/movie/top.json?key=b",
-            "https://host.test/sort=x|rd=K/catalog/movie/top.json",
+            "https://host.test/sort=x|opt=K/catalog/movie/top.json",
             "https://other.test/catalog/movie/top.json?key=a",
         ]
     );

@@ -11,7 +11,7 @@ pub(super) const KITSU_API: &str = "https://kitsu.app/api/edge/anime";
 #[derive(Debug, PartialEq)]
 pub enum SkipLookup { IntroDb { imdb: String, season: u32, episode: u32 }, Kitsu { id: u64, episode: u32 }, Mal { id: u64, episode: u32 } }
 
-/// "tt0903747:1:2" (IntroDB), "kitsu:1376:5" and "mal:5114:3" (AniSkip); None for films and the rest.
+/// "tt0000001:1:2" (IntroDB), "kitsu:101:5" and "mal:100:3" (AniSkip); None for films and the rest.
 pub fn skip_lookup(video_id: &str) -> Option<SkipLookup> {
     let parts: Vec<&str> = video_id.split(':').collect();
     match parts.as_slice() {

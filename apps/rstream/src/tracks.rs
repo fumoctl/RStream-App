@@ -1,7 +1,7 @@
 //! What a video file declares in its header, read from its first bytes before it plays:
 //! Matroska (EBML Info and Tracks) and MP4 (moov). Play uses its audio tracks to choose a file
 //! that really has the audio language you set, and its picture (size, HDR, Dolby Vision,
-//! length) to rank files by what they are, as labels written by add-ons and scrapers are often
+//! length) to rank files by what they are, as labels written by add-ons are often
 //! wrong.
 
 /// One audio track: its language tag as the file has it ("eng", "it", "" when untagged or "und")

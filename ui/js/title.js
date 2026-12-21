@@ -338,7 +338,7 @@ export function mountTitle(container, mediaInput, shell) {
     chooserQuery = "";
     chooserSources = { status: "loading", sources: [], failed: [] };
     renderModals();
-    invoke("list_sources", { media, videoId })
+    invoke("list_sources", { media, videoId, episodes: meta?.episodes || [] })
       .then((res) => {
         if (disposed || !chooser || chooser.videoId !== videoId) return;
         const loaded = res.sources || [];
@@ -414,7 +414,11 @@ export function mountTitle(container, mediaInput, shell) {
           ? prompt.episode.id
           : (batchEps[0]?.id || media.id);
       try {
-        const res = await invoke("list_sources", { media, videoId: refVid });
+        const res = await invoke("list_sources", {
+          media,
+          videoId: refVid,
+          episodes: meta?.episodes || [],
+        });
         if (disposed || !dlPrompt) return;
         const playable = (res.sources || []).filter((s) => s.playable && !s.saved_kind);
         dlState.sources = playable;
@@ -499,7 +503,8 @@ export function mountTitle(container, mediaInput, shell) {
       </button>`;
     } else if (nextEpId) {
       const verb = media.last_video_id === nextEpId && inProg ? "Resume" : "Play";
-      const epLbl = episodeLabel(nextEpId);
+      const nextEp = episodes.find((e) => e.id === nextEpId);
+      const epLbl = episodeLabel(nextEp || nextEpId);
       playBtnHtml = `<button type="button" class="pill accent play-big" data-title-play="${esc(nextEpId)}" data-title-play-lbl="${esc(epLbl)}" ${busyVideoId ? "disabled" : ""}>
         ${
           busyVideoId
@@ -718,7 +723,8 @@ export function mountTitle(container, mediaInput, shell) {
             const isLast = media.last_video_id === e.id;
             const isNext = nextId === e.id;
             const stUrl = stillsForSeason[e.number] || stillsForSeason[String(e.number)];
-            const candidates = [stUrl, e.thumbnail].filter(Boolean);
+            const ownThumb = e.thumbnail && !e.thumbnail.includes("metahub.space");
+            const candidates = (ownThumb ? [e.thumbnail, stUrl] : [stUrl, e.thumbnail]).filter(Boolean);
             const lbl = episodeLabel(e);
             const epJson = esc(JSON.stringify(e));
             return `<div style="--i:${Math.min(8, idx)}" class="ep-tile${isNext ? " next" : ""}${done ? " seen" : ""}${isLast ? " last" : ""}">
@@ -1691,7 +1697,8 @@ export function mountTitle(container, mediaInput, shell) {
         if (isFilm) startAutoPlay(media.id, null);
         else if (seenReady) {
           const next = upNextEpisodeId(episodes, media, seenSet);
-          if (next) startAutoPlay(next, episodeLabel(next));
+          const nextEp = episodes.find((e) => e.id === next);
+          if (next) startAutoPlay(next, episodeLabel(nextEp || next));
         }
       } else if (ch === "l") {
         const next = liked === 1 ? 0 : 1;

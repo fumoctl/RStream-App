@@ -48,7 +48,7 @@ static SHOWS: OnceLock<Mutex<Shared>> = OnceLock::new();
 
 /// TVmaze's show for a series, with its cast, crew, seasons, episodes, images and next episode in one answer.
 async fn tvmaze_show(m: &Media) -> Option<Value> {
-    if m.kind == "movie" { return None; }
+    if is_film_kind(&m.kind) { return None; }
     let imdb = imdb_of(m)?;
     once(&SHOWS, imdb.clone(), async move {
         let found = get_json("https://api.tvmaze.com/lookup/shows".into(), vec![("imdb", imdb)]).await?;
@@ -104,7 +104,7 @@ pub(super) fn tvmaze_production(show: &Value) -> Artwork {
     }
     let season_posters = e["seasons"].as_array().into_iter().flatten()
         .filter_map(|x| Some((x["number"].as_i64()?, tvmaze_image(x)?))).collect();
-    // TVmaze backgrounds have no textless flag (some carry network watermarks like Netflix/Prime),
+    // TVmaze backgrounds have no textless flag (some carry network watermarks),
     // so only keep the highest-res one as a single fallback backdrop, never as cycling hero stills.
     let backdrop = tvmaze_embedded_images(show, "background").into_iter().next();
     let poster = tvmaze_embedded_images(show, "poster").into_iter().next().or_else(|| tvmaze_image(show));
@@ -136,7 +136,7 @@ static ANIME_ART: OnceLock<Mutex<Shared>> = OnceLock::new();
 static ANIZIP: OnceLock<Mutex<Shared>> = OnceLock::new();
 
 pub(super) fn is_animated_series(m: &Media) -> bool {
-    m.kind != "movie" && (m.kind == "anime" || m.genres.is_empty()
+    !is_film_kind(&m.kind) && (m.kind == "anime" || m.kind.ends_with(".series") || m.genres.is_empty()
         || m.genres.iter().any(|g| g.eq_ignore_ascii_case("animation") || g.eq_ignore_ascii_case("anime")))
 }
 
@@ -464,7 +464,7 @@ fn has_artwork(art: &Artwork) -> bool {
 
 /// Synchronously read cached free series/anime production (TVmaze + AniList) if already fetched.
 pub fn cached_series_free(m: &Media) -> Option<Artwork> {
-    if m.kind == "movie" { return None; }
+    if is_film_kind(&m.kind) { return None; }
     let imdb = imdb_of(m)?;
     let tv = SHOWS.get().and_then(|c| c.lock().ok()?.get(&imdb).cloned())
         .and_then(|cell| cell.get().map(tvmaze_production));
@@ -488,7 +488,7 @@ pub fn cached_series_free(m: &Media) -> Option<Artwork> {
 /// ARM + AniList extraLarge season posters). Runs alongside fast hero art so the hero paints
 /// immediately without waiting on series lookups, while free season posters & cast win over TMDB.
 pub async fn open_series_free(m: &Media) -> Option<Artwork> {
-    if m.kind == "movie" { return None; }
+    if is_film_kind(&m.kind) { return None; }
     if let Some(hit) = cached_series_free(m) { return Some(hit); }
     let (show, anime) = tokio::join!(tvmaze_show(m), anime_artwork(m));
     let out = match (show.map(|s| tvmaze_production(&s)), anime) {
@@ -531,7 +531,7 @@ pub async fn open_production(m: &Media) -> Option<Artwork> {
 /// `art` with `extra` filling ONLY what `art` lacks (per-item for season posters, cast/crew
 /// portraits, studios and stills). Free sources pass as `art`; TMDB passes as `extra`.
 /// The one deliberate exception: a verified textless backdrop (`backdrop_clean == true`, e.g.
-/// TMDB `iso_639_1: null`) upgrades an unverified promotional backdrop so Netflix/Prime/Amazon
+/// TMDB `iso_639_1: null`) upgrades an unverified promotional backdrop so third-party network
 /// watermarks never appear on the hero.
 pub fn with_extras(mut art: Artwork, extra: Artwork) -> Artwork {
     if art.genres.is_empty() { art.genres = extra.genres; }
@@ -643,7 +643,7 @@ mod tests {
         let rows = json!([
             {"k":{"value":"cast"},"vLabel":{"value":"Q123"}},
             {"k":{"value":"cast"},"vLabel":{"value":"Extra Person"}},
-            {"k":{"value":"cast"},"vLabel":{"value":"Lead Actor"},"chLabel":{"value":"Cobb"},"img":{"value":"http://commons.wikimedia.org/wiki/Special:FilePath/Lead%20Actor.jpg"}},
+            {"k":{"value":"cast"},"vLabel":{"value":"Lead Actor"},"chLabel":{"value":"Lead Role"},"img":{"value":"http://commons.wikimedia.org/wiki/Special:FilePath/Lead%20Actor.jpg"}},
             {"k":{"value":"Directed by"},"vLabel":{"value":"A Director"},"img":{"value":"http://commons.wikimedia.org/wiki/Special:FilePath/D.jpg"}},
             {"k":{"value":"studio"},"vLabel":{"value":"No Logo Pictures"}},
             {"k":{"value":"studio"},"vLabel":{"value":"Logo Pictures"},"img":{"value":"http://commons.wikimedia.org/wiki/Special:FilePath/Logo.svg"}},
@@ -652,7 +652,7 @@ mod tests {
         ]);
         let art = wikidata_production(&rows);
         assert_eq!(art.cast.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Lead Actor", "Extra Person"]);
-        assert_eq!(art.cast[0].role, "Cobb");
+        assert_eq!(art.cast[0].role, "Lead Role");
         assert_eq!(art.cast[0].photo.as_deref(), Some("https://commons.wikimedia.org/wiki/Special:FilePath/Lead%20Actor.jpg?width=360"));
         assert_eq!(art.crew.len(), 1);
         assert_eq!((art.crew[0].0.as_str(), art.crew[0].1[0].name.as_str()), ("Directed by", "A Director"));
@@ -667,8 +667,8 @@ mod tests {
             "language":"English",
             "image":{"medium":"https://static.tvmaze.com/show-m.jpg","original":"https://static.tvmaze.com/show-o.jpg"},
             "_embedded":{
-                "cast":[{"person":{"name":"Bryan Cranston","image":{"medium":"https://static.tvmaze.com/p-m.jpg","original":"https://static.tvmaze.com/p-o.jpg"}},"character":{"name":"Walter White"}}],
-                "crew":[{"type":"Creator","person":{"name":"Vince Gilligan","image":{"medium":"https://static.tvmaze.com/v.jpg"}}}],
+                "cast":[{"person":{"name":"Series Actor","image":{"medium":"https://static.tvmaze.com/p-m.jpg","original":"https://static.tvmaze.com/p-o.jpg"}},"character":{"name":"Lead Character"}}],
+                "crew":[{"type":"Creator","person":{"name":"Show Creator","image":{"medium":"https://static.tvmaze.com/v.jpg"}}}],
                 "seasons":[{"number":1,"image":{"medium":"https://static.tvmaze.com/s1-m.jpg","original":"https://static.tvmaze.com/s1-o.jpg"}},{"number":2,"image":null}],
                 "images":[
                     {"type":"background","main":false,"resolutions":{"original":{"url":"https://static.tvmaze.com/bg-1080.jpg","width":1920,"height":1080}}},
@@ -678,9 +678,9 @@ mod tests {
             }
         });
         let art = tvmaze_production(&show);
-        assert_eq!(art.cast[0].role, "Walter White");
+        assert_eq!(art.cast[0].role, "Lead Character");
         assert_eq!(art.cast[0].photo.as_deref(), Some("https://static.tvmaze.com/p-o.jpg"));
-        assert_eq!((art.crew[0].0.as_str(), art.crew[0].1[0].name.as_str()), ("Created by", "Vince Gilligan"));
+        assert_eq!((art.crew[0].0.as_str(), art.crew[0].1[0].name.as_str()), ("Created by", "Show Creator"));
         assert_eq!(art.crew[0].1[0].photo.as_deref(), Some("https://static.tvmaze.com/v.jpg"));
         assert_eq!(art.season_posters.get(&1).map(String::as_str), Some("https://static.tvmaze.com/s1-o.jpg"));
         assert_eq!(art.backdrop.as_deref(), Some("https://static.tvmaze.com/bg-1440.jpg"));
@@ -691,17 +691,17 @@ mod tests {
     #[test]
     fn arm_and_anilist_map_multi_season_anime_posters() {
         let arm = json!([
-            {"anilist": 113415, "thetvdb-season": 1, "media": "TV"},
-            {"anilist": 145064, "thetvdb-season": 2, "media": "TV"},
-            {"anilist": 172463, "thetvdb-season": 3, "media": "TV"},
-            {"anilist": 209895, "thetvdb-season": 3, "media": "TV"}
+            {"anilist": 1001, "thetvdb-season": 1, "media": "TV"},
+            {"anilist": 1002, "thetvdb-season": 2, "media": "TV"},
+            {"anilist": 1003, "thetvdb-season": 3, "media": "TV"},
+            {"anilist": 1004, "thetvdb-season": 3, "media": "TV"}
         ]);
         let season_ids = anime_season_ids(&arm);
-        assert_eq!(season_ids.get(&3), Some(&vec![172463, 209895]));
+        assert_eq!(season_ids.get(&3), Some(&vec![1003, 1004]));
         let anilist = json!({
             "data": {"Page": {"media": [
-                {"id": 113415, "coverImage": {"extraLarge": "https://s4.anilist.co/s1.jpg"}, "bannerImage": "https://s4.anilist.co/b1.jpg"},
-                {"id": 172463, "coverImage": {"extraLarge": "https://s4.anilist.co/s3.jpg"}, "bannerImage": null}
+                {"id": 1001, "coverImage": {"extraLarge": "https://s4.anilist.co/s1.jpg"}, "bannerImage": "https://s4.anilist.co/b1.jpg"},
+                {"id": 1003, "coverImage": {"extraLarge": "https://s4.anilist.co/s3.jpg"}, "bannerImage": null}
             ]}}
         });
         let art = anilist_artwork_from(&season_ids, &anilist);
@@ -734,7 +734,7 @@ mod tests {
                 Person { name: "Actor B".into(), role: String::new(), photo: None },
             ],
             crew: vec![("Created by".into(), vec![Person { name: "Creator X".into(), role: String::new(), photo: None }])],
-            studios: vec![Studio { name: "MAPPA".into(), logo: "https://free.example/mappa.png".into() }],
+            studios: vec![Studio { name: "StudioA".into(), logo: "https://free.example/studioa.png".into() }],
             ..Artwork::default()
         };
         free.season_posters.insert(1, "https://free.example/s1.jpg".into());
@@ -753,8 +753,8 @@ mod tests {
                 ("Music by".into(), vec![Person { name: "Composer Y".into(), role: String::new(), photo: Some("https://tmdb.example/y.jpg".into()) }]),
             ],
             studios: vec![
-                Studio { name: "mappa".into(), logo: "https://tmdb.example/mappa.png".into() },
-                Studio { name: "TOHO".into(), logo: "https://tmdb.example/toho.png".into() },
+                Studio { name: "studioa".into(), logo: "https://tmdb.example/studioa.png".into() },
+                Studio { name: "StudioB".into(), logo: "https://tmdb.example/studiob.png".into() },
             ],
             ..Artwork::default()
         };
@@ -774,11 +774,11 @@ mod tests {
         assert_eq!(merged.crew[0].1[0].photo.as_deref(), Some("https://tmdb.example/x.jpg"));
         assert_eq!(merged.crew[1].0, "Music by");
         assert_eq!(merged.studios.len(), 2);
-        assert_eq!(merged.studios[0].logo, "https://free.example/mappa.png");
-        assert_eq!(merged.studios[1].name, "TOHO");
+        assert_eq!(merged.studios[0].logo, "https://free.example/studioa.png");
+        assert_eq!(merged.studios[1].name, "StudioB");
 
         // Verified textless (ad-free) backdrop upgrades an unverified promotional backdrop.
-        let promo = Artwork { backdrop: Some("https://free.example/netflix-ad.jpg".into()), backdrop_clean: false, ..Artwork::default() };
+        let promo = Artwork { backdrop: Some("https://free.example/watermarked-promo.jpg".into()), backdrop_clean: false, ..Artwork::default() };
         let clean = Artwork { backdrop: Some("https://tmdb.example/textless.jpg".into()), backdrop_clean: true, ..Artwork::default() };
         let upgraded = with_extras(promo, clean);
         assert_eq!(upgraded.backdrop.as_deref(), Some("https://tmdb.example/textless.jpg"));
@@ -792,8 +792,8 @@ mod tests {
     fn live_keyless_sources() {
         assert!(std::env::var_os("VEYLO_DX_DATA").is_some(), "point VEYLO_DX_DATA at an empty folder");
         init().unwrap();
-        let film = Media::from_json(&json!({"id":"tt1375666","type":"movie","name":"Inception","releaseInfo":"2010","genres":["Sci-Fi","Action"]}), CANONICAL_ADDON).unwrap();
-        let series = Media::from_json(&json!({"id":"tt0903747","type":"series","name":"Breaking Bad","releaseInfo":"2008–2013","genres":["Drama","Crime"]}), CANONICAL_ADDON).unwrap();
+        let film = Media::from_json(&json!({"id":"tt0000001","type":"movie","name":"Sample Film","releaseInfo":"2020","genres":["Sci-Fi","Action"]}), CANONICAL_ADDON).unwrap();
+        let series = Media::from_json(&json!({"id":"tt0000002","type":"series","name":"Sample Series","releaseInfo":"2020–2024","genres":["Drama"]}), CANONICAL_ADDON).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             assert!(!tmdb_ready());

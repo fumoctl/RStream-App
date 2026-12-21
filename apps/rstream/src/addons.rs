@@ -379,10 +379,10 @@ mod tests {
     #[test]
     fn languages_match_flags_and_release_tags() {
         let it = language("italian").unwrap();
-        assert!(it.matches("Inception 2010 2160p\n🇬🇧 / 🇮🇹"));
-        assert!(it.matches("Inception.2010.BDRemux.Ita.Eng.x265"));
-        assert!(!it.matches("Inception.2010.2160p.WEB-DL.Italic.Subs"));
-        assert!(!it.matches("Inception 2010 2160p 🇬🇧"));
+        assert!(it.matches("Sample Film 2010 2160p\n🇬🇧 / 🇮🇹"));
+        assert!(it.matches("Sample.Film.2010.BDRemux.Ita.Eng.x265"));
+        assert!(!it.matches("Sample.Film.2010.2160p.WEB-DL.Italic.Subs"));
+        assert!(!it.matches("Sample Film 2010 2160p 🇬🇧"));
         assert!(!it.matches("Film.2160p\n💾 79 GiB\n🇬🇧 / 🇯🇵 Subs / 🇬🇧 / 🇮🇹"));
         assert!(!it.matches("Film 2010 AC3 5.1 ENG 2160p sub ITA"));
         assert!(it.matches("Film (2010) AC3 5.1 ITA.ENG 2160p H265 sub NUita.eng"));
